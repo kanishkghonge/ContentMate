@@ -15098,7 +15098,8 @@ function getWebDavSettings() { try { return { remoteFile: 'contentmate-backup.js
 function saveWebDavSettings(value) { const next = { ...getWebDavSettings(), ...value }; localStorage.setItem(KEY, JSON.stringify(next)); return next; }
 function directoryUrl(s) { const base = String(s.url || '').trim().replace(/\/+$/, ''); if (!base) throw new Error('Enter the WebDAV URL.'); return base; }
 function url(s) { const base = directoryUrl(s); const file = String(s.remoteFile || s.filename || 'contentmate-backup.json').trim().replace(/^\/+/, ''); return `${base}/${file.split('/').map(encodeURIComponent).join('/')}`; }
-async function request(s, method, body, target = url(s)) { if (!s.username || !s.password) throw new Error('Enter the WebDAV username and app password.'); try { const host = typeof location !== 'undefined' ? location.hostname : ''; const proxy = host === '127.0.0.1' || host === 'localhost'; const response = await fetch(proxy ? '/api/webdav' : target, { method: proxy ? 'POST' : method, headers: proxy ? { 'Content-Type': 'application/json' } : { Authorization: `Basic ${btoa(`${s.username}:${s.password}`)}`, ...(method === 'PROPFIND' ? { Depth: '1' } : {}), ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) }, body: proxy ? JSON.stringify({ url: target, username: s.username, password: s.password, method, body }) : body, cache: 'no-store' }); if (!response.ok) throw new Error(`WebDAV ${method} failed (${response.status}).`); return response; } catch (e) { if (e instanceof TypeError) throw new Error('The deployed site cannot reach this WebDAV server directly because of browser CORS. Run server.py locally or deploy its /api/webdav proxy on the same production host.'); throw e; } }
+async function request(s, method, body, target = url(s)) { if (!s.username || !s.password) throw new Error('Enter the WebDAV username and app password.'); try { // Use the same-origin /api/webdav relay (server.py locally, Cloudflare Pages function in production) whenever the app is served over HTTP(S); browsers block direct Koofr calls via CORS. Only file:// falls back to a direct request.
+const proxy = typeof location !== 'undefined' && /^https?:$/.test(location.protocol); const response = await fetch(proxy ? '/api/webdav' : target, { method: proxy ? 'POST' : method, headers: proxy ? { 'Content-Type': 'application/json' } : { Authorization: `Basic ${btoa(`${s.username}:${s.password}`)}`, ...(method === 'PROPFIND' ? { Depth: '1' } : {}), ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) }, body: proxy ? JSON.stringify({ url: target, username: s.username, password: s.password, method, body }) : body, cache: 'no-store' }); if (!response.ok) throw new Error(`WebDAV ${method} failed (${response.status}).`); return response; } catch (e) { if (e instanceof TypeError) throw new Error('The deployed site cannot reach this WebDAV server directly because of browser CORS. Run server.py locally or deploy its /api/webdav proxy on the same production host.'); throw e; } }
 async function pushDatabase(s, backup) { await request(s, 'PUT', JSON.stringify(backup, null, 2)); }
 async function pullDatabase(s) { const data = await (await request(s, 'GET')).json().catch(() => null); if (!data || !data.version) throw new Error('The remote file is not a valid Content Mate backup.'); return data; }
 async function testWebDav(s) { await request(s, 'PROPFIND', null, directoryUrl(s)); }
@@ -19688,6 +19689,1734 @@ const DEFAULT_IDEAS = [
         "evidence":  "Research priority: Core",
         "isDefault":  true,
         "isUserCreated":  false
+    },
+    {
+        "title":  "What did your patients try before they came to you: chemist, quack, YouTube or home remedy?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Informal competitors: chemists, quacks and self-medication",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many of your patients asked the chemist next door first?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Informal competitors: chemists, quacks and self-medication",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When the chemist says \"doctor ko dikha lo\", whose name does he say?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Informal competitors: chemists, quacks and self-medication",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which conditions you treat do patients self-medicate for months before booking?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Informal competitors: chemists, quacks and self-medication",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How do you compete with a ₹50 steroid cream that \"works\" for a week?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Informal competitors: chemists, quacks and self-medication",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does a patient lose by going to a quack first, and can you show it without insulting them?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Informal competitors: chemists, quacks and self-medication",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What should you do when a new clinic opens next door at half your fee?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Competitor moves",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which competitor fee cut would actually hurt you, and which only looks scary?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Competitor moves",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do patients leave you for the new corporate clinic, or try it once and come back?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Competitor moves",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does a chain hospital\u0027s OPD do better than you, and what can it never do?",
+        "description":  null,
+        "category":  "Market demand \u0026 local competition",
+        "subcategory":  "Competitor moves",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What words do patients use for your specialty when they don\u0027t know the medical term?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Words patients actually use",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do patients type into Google at 1am about the problem you treat?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Words patients actually use",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does \"endocrinologist\" mean anything to your patients, or does \"thyroid doctor\"?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Words patients actually use",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which symptom would make someone search for you without knowing you exist?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Words patients actually use",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which gyms, salons, schools, labs or pharmacies already see your future patients?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Borrowed footfall",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who in your locality gets asked \"which doctor?\" most often?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Borrowed footfall",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who moved into your area this year, and how will they find a doctor?",
+        "description":  null,
+        "category":  "Visibility \u0026 patient discovery",
+        "subcategory":  "Borrowed footfall",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which single problem could you become \"the doctor for\" in your city?",
+        "description":  null,
+        "category":  "Positioning \u0026 service mix",
+        "subcategory":  "Problem-based niches",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When patients refer you, do they say \"good doctor\" or \"the X doctor\"?",
+        "description":  null,
+        "category":  "Positioning \u0026 service mix",
+        "subcategory":  "Problem-based niches",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What would it take to become the calm second-opinion doctor for scared patients?",
+        "description":  null,
+        "category":  "Positioning \u0026 service mix",
+        "subcategory":  "Problem-based niches",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is your clinic positioned as cheap, premium or neither, and did you choose that?",
+        "description":  null,
+        "category":  "Positioning \u0026 service mix",
+        "subcategory":  "Problem-based niches",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who is your low fee attracting, and who is it putting off?",
+        "description":  null,
+        "category":  "Positioning \u0026 service mix",
+        "subcategory":  "Problem-based niches",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which film, cricket moment or viral trend could explain a clinic-growth idea?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could an AI voice asking the doctor a question work as a format?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which clinic-growth topic would be easier to watch on a whiteboard?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which joke about doctors\u0027 lives would your audience share?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If each video is a lottery ticket, who is the one viewer you\u0027re really writing for?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which question did patients ask you six times this week?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could your standard patient explanation become both a WhatsApp video and a reel?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is your content reaching the family member who decides, or only the patient?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does fake intellectual content look like in the doctor niche, and is yours guilty?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Would a carousel of \"hooks doctors should use\" with a cinematic cover work?",
+        "description":  null,
+        "category":  "Content strategy \u0026 creator workflow",
+        "subcategory":  "Borrowed interest and formats",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does your washroom tell patients about your sterilisation?",
+        "description":  null,
+        "category":  "Patient experience \u0026 communication",
+        "subcategory":  "Small things patients judge you on",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do family members notice after 40 minutes in your waiting room?",
+        "description":  null,
+        "category":  "Patient experience \u0026 communication",
+        "subcategory":  "Small things patients judge you on",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do patients leave with a drawing, a written plan, or only their memory?",
+        "description":  null,
+        "category":  "Patient experience \u0026 communication",
+        "subcategory":  "Small things patients judge you on",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many minutes do patients feel you spent with them, versus how many you did?",
+        "description":  null,
+        "category":  "Patient experience \u0026 communication",
+        "subcategory":  "Small things patients judge you on",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does your manner in the clinic match the doctor in your reels?",
+        "description":  null,
+        "category":  "Patient experience \u0026 communication",
+        "subcategory":  "Small things patients judge you on",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which chronic patients are more than one cycle overdue, and does anyone know?",
+        "description":  null,
+        "category":  "Follow-up systems \u0026 patient retention",
+        "subcategory":  "Drift",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who called your patient when they skipped their review: you, or nobody?",
+        "description":  null,
+        "category":  "Follow-up systems \u0026 patient retention",
+        "subcategory":  "Drift",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which doctor did your patient see on the Sunday you were closed?",
+        "description":  null,
+        "category":  "Follow-up systems \u0026 patient retention",
+        "subcategory":  "Drift",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does anyone ever look at the old patient register?",
+        "description":  null,
+        "category":  "Follow-up systems \u0026 patient retention",
+        "subcategory":  "Drift",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does the whole family come to you, or only one member?",
+        "description":  null,
+        "category":  "Follow-up systems \u0026 patient retention",
+        "subcategory":  "Drift",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When did you last raise your fee, and what has your rent done since?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If you\u0027ve had a waiting list for months, what is it saying about your fee?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What is your fee per minute of the doctor\u0027s attention?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How much do free follow-ups, relatives and \"known people\" cost you each month?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is a ₹499 fee helping you, or making you look like a sale?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Should a teleconsult cost less, the same or more than an in-person visit?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do you say when a patient bargains in the consultation room?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How do you offer a cheaper appropriate option without discounting the same treatment?",
+        "description":  null,
+        "category":  "Pricing, offers \u0026 perceived value",
+        "subcategory":  "Fee decisions doctors avoid",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How much expired stock did you throw out last year?",
+        "description":  null,
+        "category":  "Clinic finance \u0026 unit economics",
+        "subcategory":  "Leaks nobody counts",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is revenue rising while what you take home stays flat?",
+        "description":  null,
+        "category":  "Clinic finance \u0026 unit economics",
+        "subcategory":  "Leaks nobody counts",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What did you spend on interiors, and did any patient choose you because of it?",
+        "description":  null,
+        "category":  "Clinic finance \u0026 unit economics",
+        "subcategory":  "Leaks nobody counts",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many patients a day do you need just to cover rent and salaries?",
+        "description":  null,
+        "category":  "Clinic finance \u0026 unit economics",
+        "subcategory":  "Leaks nobody counts",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Would the clinic still be profitable if you paid yourself a market salary?",
+        "description":  null,
+        "category":  "Clinic finance \u0026 unit economics",
+        "subcategory":  "Leaks nobody counts",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How much of your income arrives months late from insurers or hospitals?",
+        "description":  null,
+        "category":  "Clinic finance \u0026 unit economics",
+        "subcategory":  "Leaks nobody counts",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does a monthly equipment EMI quietly change how you recommend procedures?",
+        "description":  null,
+        "category":  "Equipment, rooms \u0026 capital investment",
+        "subcategory":  "Pressure from purchases",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Did you buy a fellowship or certificate expecting patients to follow, and did they?",
+        "description":  null,
+        "category":  "Equipment, rooms \u0026 capital investment",
+        "subcategory":  "Pressure from purchases",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many patients actually asked for the procedure before you bought the machine?",
+        "description":  null,
+        "category":  "Equipment, rooms \u0026 capital investment",
+        "subcategory":  "Pressure from purchases",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What time is your first patient actually seen, and how late are you by evening?",
+        "description":  null,
+        "category":  "Capacity, scheduling \u0026 clinic operations",
+        "subcategory":  "The doctor\u0027s day",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which slot in your week is always empty, and which is always chaos?",
+        "description":  null,
+        "category":  "Capacity, scheduling \u0026 clinic operations",
+        "subcategory":  "The doctor\u0027s day",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Are walk-ins eating your procedure slots?",
+        "description":  null,
+        "category":  "Capacity, scheduling \u0026 clinic operations",
+        "subcategory":  "The doctor\u0027s day",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Would you rather extend your hours or raise your prices to earn more?",
+        "description":  null,
+        "category":  "Capacity, scheduling \u0026 clinic operations",
+        "subcategory":  "The doctor\u0027s day",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which three things in your day can only an MD do?",
+        "description":  null,
+        "category":  "Capacity, scheduling \u0026 clinic operations",
+        "subcategory":  "The doctor\u0027s day",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What happens to patient relationships when a long-time receptionist leaves?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do patients complain about to your staff but never to you?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do staff resent you when they see the day\u0027s collection, and do they know your costs?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do family members work in the clinic, and can anyone question them?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does reception say when someone calls asking \"fees kitni hai\"?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Has reception ever given medical advice over the phone?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What would a mystery-shopper\u0027s call to your clinic sound like?",
+        "description":  null,
+        "category":  "Front desk, hiring \u0026 delegation",
+        "subcategory":  "Staff as people",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does \"sochke batata hoon\" usually mean in your clinic: cost, fear, time or family?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What happens to the patient who said \"sochke batata hoon\" last week?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When do you bring up cost: during the explanation, or while standing up?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do patients leave with a clear next step, or \"come back if needed\"?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do you show the cheaper option and the no-treatment option too?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What is the honest consequence of waiting, and do you say it out loud?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does the patient carry home to explain the plan to their family?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many procedure patients are lost between visit 1 and visit 2?",
+        "description":  null,
+        "category":  "Consultation \u0026 treatment decisions",
+        "subcategory":  "\"Sochke batata hoon\"",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If a patient sued over your last procedure, what would your notes actually prove?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Documentation and consent",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does your consent form list the specific risks, or just say \"explained\"?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Documentation and consent",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How long do you keep records, and do you know how long you should?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Documentation and consent",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do you document the options you offered and what the patient chose?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Documentation and consent",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What would you do in the first hour if a relative\u0027s angry video went viral?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Where would you stand if a relative turned violent in your cabin?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which complaints came from poor communication rather than poor care?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do you know what your indemnity insurance does not cover?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could a chemist misread your prescription?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When should a teleconsult end with \"come in now\" or \"go to emergency\"?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Have you ever discussed a case online that someone could recognise?",
+        "description":  null,
+        "category":  "Medico-legal \u0026 risk",
+        "subcategory":  "Disputes and safety",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does your state require registration under the Clinical Establishments Act?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which licence would you struggle to show if an inspector walked in today?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who handles your biomedical waste, and is it documented?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If you dispense medicines, which licence does that need?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does your signboard follow the rules on what doctors may display?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does your state require you to display your fees?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If you do ultrasound, is your PCPNDT paperwork airtight?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Registrations",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which of your services attract GST, and which are exempt?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Tax and money rules",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How much TDS is cut from your hospital consulting fees, and do you claim it back?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Tax and money rules",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is your clinic a proprietorship, LLP or company, and why?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Tax and money rules",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many hours a month do you spend on paperwork a CA could do?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Tax and money rules",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Are patient reports and photos sitting on your personal WhatsApp?",
+        "description":  null,
+        "category":  "Licences, tax \u0026 compliance",
+        "subcategory":  "Tax and money rules",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How much would you have if you\u0027d started investing at 22 instead of 32?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Personal finance",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If you stopped working for six months, what would still pay the bills?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Personal finance",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do you have three to six months of clinic fixed costs saved?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Personal finance",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What happens to your income the day you retire?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Personal finance",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If you sold your clinic, what would the buyer actually get without you?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What would make your clinic sellable: systems, associates or brand?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "In a partner clinic, who owns the patients if you split?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is there a written agreement with your clinic partner?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Should you buy the clinic premises, or put that money into the practice?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "If your child joins the practice, who has the final say on prescriptions?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Should a doctor couple run one clinic or two?",
+        "description":  null,
+        "category":  "Money outside the clinic",
+        "subcategory":  "Ownership, partners and succession",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "After MBBS, what does PG cost you in years, loans and lost earnings?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Abroad or India: what would you have built here in ten years?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What signs tell you it\u0027s time to leave the hospital job for your own clinic?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Should you start as a visiting consultant before opening your own place?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could you take over a retiring doctor\u0027s practice instead of starting from zero?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "In a small city, is super-specialising too narrow?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Salaried job or own clinic: what\u0027s the real difference after risk and hours?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does a doctor need a business course, or just five numbers tracked weekly?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What happens to your patient base if you move cities?",
+        "description":  null,
+        "category":  "Doctor career decisions",
+        "subcategory":  "Big choices",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who really decides your elderly patients\u0027 treatment: the patient or their children?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Who\u0027s really in the room",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How do you involve children abroad in a surgery decision?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Who\u0027s really in the room",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "In the families you see, who decides which doctor everyone goes to?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Who\u0027s really in the room",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How many patients owe you \"next time de dunga\" money right now?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do 20 people in the waiting room think when you take a \"known person\" in first?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How do you win over a patient who has already seen four doctors?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do you do when a patient expects an injection to feel treated?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How do you handle a patient who argues with what they read online?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do anxious first-timers need to know before they walk in?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do patients open up more when you switch to their language?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Are low-fee patients treated as less deserving, even by accident?",
+        "description":  null,
+        "category":  "Patient types \u0026 family dynamics",
+        "subcategory":  "Tricky patients",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What do you say when a patient opens with \"ChatGPT said it\u0027s…\"?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "Patients and AI",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What does ChatGPT answer when someone asks for the best doctor for your specialty in your city?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "Patients and AI",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which of your tasks could AI do reliably, and which does it get randomly wrong?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "AI in the doctor\u0027s work",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which part of a doctor\u0027s job will AI never take: judgement, touch or trust?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "AI in the doctor\u0027s work",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could an AI scribe give you back an hour a day?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "AI in the doctor\u0027s work",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which software did you buy that your staff stopped using?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "AI in the doctor\u0027s work",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is that AI course teaching prompts, or saving you real minutes on Monday?",
+        "description":  null,
+        "category":  "AI \u0026 the informed patient",
+        "subcategory":  "AI in the doctor\u0027s work",
+        "evidence":  "Question bank: scripts",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Are doctors in your city growing faster than patients?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Supply, demand and trends",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Where in India are doctors scarce, and would you practise there?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Supply, demand and trends",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What will NEET and MBBS seat changes mean for competition in ten years?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Supply, demand and trends",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How are chains and aggregators changing what patients expect from small clinics?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Supply, demand and trends",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "What happens to OPD behaviour as more patients get insurance?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Supply, demand and trends",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Why do discount tactics spread so fast between clinics?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Supply, demand and trends",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Are generic drugs really the same as branded ones?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Evidence and quality",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do labs give different results for the same sample, and do you refer only to NABL labs?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Evidence and quality",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When does following a protocol blindly hurt a patient (\"death by GPS\")?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "Evidence and quality",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does word of mouth beat Google in a tier-3 town?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "City tier",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does a metro playbook (fancy interiors, English signage) backfire in a small town?",
+        "description":  null,
+        "category":  "Indian healthcare landscape",
+        "subcategory":  "City tier",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Dentists: how many patients disappear between visit 2 and the crown?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Dermatologists: can one clinic be both the honest acne doctor and the luxury botox clinic?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Gynaecologists: at which life stage do patients stop coming back?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Paediatricians: is the vaccine schedule building a relationship or just a queue?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "GPs: how do you become \"the family doctor of the area\" when you\u0027re invisible online?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Orthopaedics: how long does a surgery decision really take, and who is involved?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Ophthalmologists: when does selling spectacles start to look like a conflict?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Psychiatrists: how do you grow when patients won\u0027t review or share?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "ENT and chest: which pollution or allergy months could you prepare for?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Diabetologists: could weekly WhatsApp readings replace some visits?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Physiotherapists: at which session do patients quit, and why?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Aesthetic clinics: what can you legally show in before-and-afters?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "IVF clinics: which non-medical moment makes couples switch clinics?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Chronic-condition doctors: how do you answer \"Ayurveda has no side effects\"?",
+        "description":  null,
+        "category":  "Specialty playbooks",
+        "subcategory":  "Specialty by specialty",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which GP refers you the most, and have you ever thanked them?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do referring doctors hear back about the patients they sent you?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do you choose labs for quality or for convenience?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which hospital admits your patients when you can\u0027t?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which nearby specialist could you refer to and from?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do talks at IMA meetings bring you referrals?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Should you consult at a corporate hospital, or compete with it?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Referrers, labs and hospitals",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Where do pharma samples and sponsored conferences cross the ethical line?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Money and ethics",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Have you been offered a lab or diagnostic \"cut\", and what does it really cost you?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Money and ethics",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When did you last renegotiate with a supplier?",
+        "description":  null,
+        "category":  "Professional relationships",
+        "subcategory":  "Money and ethics",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "When did you last take a full Sunday off?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Is a 14-hour OPD dedication, or a business problem?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank: notes",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Why do doctors feel guilty charging for their time?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "How does your tiredness show up in your reviews?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who in your clinic is responsible for growth, if not you?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Would your clinic survive if you were sick for a month?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Did medical school teach you a single hour of running a clinic?",
+        "description":  null,
+        "category":  "Doctor wellbeing \u0026 identity",
+        "subcategory":  "The doctor behind the clinic",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Which offices near you could sign a corporate health tie-up?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Would a talk at a housing society bring you patients?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could an annual health package bring patients back every year?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could follow-ups move online to free up clinic slots?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Who in your area needs home visits and would pay for them?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could out-of-city patients pay for an online second opinion on their reports?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Do NRI patients travel to India for what you do?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Does a clinic pharmacy make patients trust you more or less?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Would your own skincare or supplement brand look like expertise or upselling?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
+    },
+    {
+        "title":  "Could you teach other doctors what you\u0027ve figured out?",
+        "description":  null,
+        "category":  "Other revenue lines",
+        "subcategory":  "Beyond the OPD",
+        "evidence":  "Question bank",
+        "isDefault":  true,
+        "isUserCreated":  false
     }
 ];
 
@@ -20490,6 +22219,8 @@ const DashboardView = {
     );
 
     const activeNotes = allNotes.filter((n) => !n.is_archived).slice(0, 2);
+    const interactionRecordedToday = allNotes.some((note) => !note.is_archived && String(note.created_at || '').slice(0, 10) === todayStr);
+    const interactionTaskDone = profile.dailyInteractionTaskDate === todayStr;
 
     let html = `
       <div class="action-deck">
@@ -20503,6 +22234,10 @@ const DashboardView = {
             <div class="dashboard-summary-item"><strong>${todayPosts.length}</strong><span>${todayPosts.length === 1 ? 'post scheduled' : 'posts scheduled'}</span></div>
             <div class="dashboard-summary-item"><strong>${pendingScripts.length}</strong><span>${pendingScripts.length === 1 ? 'script to review' : 'scripts to review'}</span></div>
             ${enableFilming ? `<div class="dashboard-summary-item"><strong>${filmingToday}</strong><span>${filmingToday === 1 ? 'post to film today' : 'posts to film today'}</span></div>` : ''}
+          </div>
+          <div class="dashboard-general-task" style="display:flex;align-items:center;gap:10px;margin-top:16px;padding:12px 14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-secondary);">
+            <button type="button" class="dashboard-task-circle ${interactionTaskDone ? 'is-complete' : ''}" id="dash-toggle-interaction-task" aria-label="${interactionTaskDone ? 'Mark interaction task incomplete' : 'Mark interaction task complete'}" style="width:24px;height:24px;border-radius:50%;border:2px solid var(--accent-green);background:${interactionTaskDone ? 'var(--accent-green)' : 'transparent'};color:white;display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;">${interactionTaskDone ? '✓' : ''}</button>
+            <div><strong>General task: record today\'s interaction</strong><div style="font-size:12px;color:var(--text-secondary);">${interactionRecordedToday ? '✓ Interaction recorded today' : 'Record an interaction or quick note today.'}</div></div>
           </div>
         </div>
     `;
@@ -20692,6 +22427,11 @@ const DashboardView = {
 
     // Attach Event Listeners
     document.getElementById('dash-zen-record-insight')?.addEventListener('click', () => openModal('insightCreate'));
+    document.getElementById('dash-toggle-interaction-task')?.addEventListener('click', async () => {
+      const nextProfile = { ...profile, dailyInteractionTaskDate: interactionTaskDone ? null : todayStr };
+      await db.saveProfile(nextProfile);
+      DashboardView.render(container, navigateTo, openModal);
+    });
     document.getElementById('dash-btn-start-review')?.addEventListener('click', () => navigateTo('review'));
     document.getElementById('dash-btn-view-schedule')?.addEventListener('click', () => navigateTo('schedule'));
     document.getElementById('dash-btn-view-notes')?.addEventListener('click', () => navigateTo('notes'));
@@ -23646,6 +25386,8 @@ const WELCOME = 'ideamate_welcome_seen_v2';
 const SPECIALTIES = ['Clinic Growth','Ayurveda','Cardiology','Conservative Dentistry','Dental Public Health','Dentistry','Endodontics','Emergency Medicine','Endocrinology','Family Medicine','General Physician','Gastroenterology','Homeopathy','Implant Dentistry','Internal Medicine','Maxillofacial Surgery','Oral & Maxillofacial Pathology','Oral Medicine','Oral Surgery','Orthodontics','Paediatric Dentistry','Periodontics','Prosthodontics','Public Health Dentistry','Neurology','Obstetrics & Gynaecology','Oncology','Ophthalmology','Orthopaedics','Otolaryngology (ENT)','Paediatrics','Psychiatry','Pulmonology','Radiology','Rheumatology','Urology','Dental Hygiene'].sort((a,b)=>a.localeCompare(b));
 const read = () => getIdeaMateIdeas();
 const save = (items) => localStorage.setItem(IDEA_MATE_STORAGE_KEY, JSON.stringify(items));
+// Apply changes to the stored copy of an idea (read() returns fresh objects, so mutating a rendered idea alone is lost).
+const update = (id, changes) => { const items = read(), item = items.find((x) => x.id === id); if (item) { Object.assign(item, changes); save(items); } };
 const ensureTutorialIdea = (specialty) => {
   const ideas = read();
   if (specialty !== 'General Physician' || ideas.some((idea) => idea.specialty === specialty)) return ideas;
@@ -23685,9 +25427,9 @@ function discovery(container, idea, openModal, rerender) {
   const card = document.getElementById('ideamate-discovery'); card.style.display = 'block';
   card.innerHTML = `<h3>${escapeHtml(idea.title)}</h3><p class="idea-meta-label">${escapeHtml(idea.category || 'Uncategorized')}${idea.subcategory ? ` · ${escapeHtml(idea.subcategory)}` : ''}</p><p>${escapeHtml(idea.description || 'Add clinical context before converting this into a script.')}</p><button class="btn btn-accent btn-sm" id="discovery-use">I will use this</button> <button class="btn btn-secondary btn-sm" id="discovery-edit">Edit</button> <button class="btn btn-secondary btn-sm" id="discovery-other">Other idea</button> <button class="btn btn-ghost btn-sm" id="discovery-trash">Trash</button>`;
   document.getElementById('discovery-use').onclick = () => { const items=read(), item=items.find((x)=>x.id===idea.id); if(item){item.status='used';item.useCount=(item.useCount||0)+1;item.usedAt=new Date().toISOString();save(items);} openModal('insightCreate',{prefillTitle:idea.title,source:'ideamate'}); };
-  document.getElementById('discovery-edit').onclick = () => { idea.title=window.prompt('Edit idea title',idea.title)||idea.title; save(read()); rerender(); };
+  document.getElementById('discovery-edit').onclick = () => { const title=window.prompt('Edit idea title',idea.title); if(title===null||!title.trim())return; update(idea.id,{title:title.trim()}); rerender(); };
   document.getElementById('discovery-other').onclick = () => document.getElementById('btn-ideamate-random').click();
-  document.getElementById('discovery-trash').onclick = () => { idea.status='trashed'; save(read()); rerender(); };
+  document.getElementById('discovery-trash').onclick = () => { update(idea.id,{status:'trashed'}); rerender(); };
 }
 
 const IdeaMateView = { render(container, navigateTo, openModal) {
@@ -23703,7 +25445,7 @@ const IdeaMateView = { render(container, navigateTo, openModal) {
   document.getElementById('btn-ideamate-new').onclick=()=>openModal('insightCreate',{source:'ideamate'});
   document.getElementById('btn-ideamate-mine').onclick=()=>{container.dataset.ideamateFilter=showingMine?'':'mine';rerender();};
   document.getElementById('btn-ideamate-change').onclick=()=>{localStorage.removeItem(WELCOME);welcome(container,rerender);};
-  document.getElementById('btn-ideamate-random').onclick=()=>{const pool=ideas.filter((x)=>x.status!=='saved');if(!pool.length){showToast(`No fresh ${specialty} ideas are available yet.`,'info');return;}discovery(container,pool[Math.floor(Math.random()*pool.length)],openModal,rerender);};
+  document.getElementById('btn-ideamate-random').onclick=()=>{const pool=ideas.filter((x)=>!x.status||x.status==='fresh');if(!pool.length){showToast(`No fresh ${specialty} ideas are available yet.`,'info');return;}discovery(container,pool[Math.floor(Math.random()*pool.length)],openModal,rerender);};
 } };
 
 /* js/tutorial.js */

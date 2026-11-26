@@ -10,7 +10,7 @@ export async function onRequestPost({ request }) {
       return new Response('Invalid Koofr URL', { status: 400 });
     }
 
-    if (!username || !password || !['GET', 'PUT'].includes(method)) {
+    if (!username || !password || !['GET', 'PUT', 'PROPFIND'].includes(method)) {
       return new Response('Invalid WebDAV request', { status: 400 });
     }
 
@@ -18,6 +18,7 @@ export async function onRequestPost({ request }) {
       method,
       headers: {
         Authorization: `Basic ${btoa(`${username}:${password}`)}`,
+        ...(method === 'PROPFIND' ? { Depth: '1' } : {}),
         ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {})
       },
       body: body || undefined

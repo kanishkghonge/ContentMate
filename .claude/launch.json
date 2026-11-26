@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "contentmate",
+      "runtimeExecutable": "C:\\Users\\kanishk\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "runtimeArgs": ["server.py"],
+      "port": 8765
+    }
+  ]
+}

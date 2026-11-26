@@ -6,6 +6,8 @@ const WELCOME = 'ideamate_welcome_seen_v2';
 const SPECIALTIES = ['Clinic Growth','Ayurveda','Cardiology','Conservative Dentistry','Dental Public Health','Dentistry','Endodontics','Emergency Medicine','Endocrinology','Family Medicine','General Physician','Gastroenterology','Homeopathy','Implant Dentistry','Internal Medicine','Maxillofacial Surgery','Oral & Maxillofacial Pathology','Oral Medicine','Oral Surgery','Orthodontics','Paediatric Dentistry','Periodontics','Prosthodontics','Public Health Dentistry','Neurology','Obstetrics & Gynaecology','Oncology','Ophthalmology','Orthopaedics','Otolaryngology (ENT)','Paediatrics','Psychiatry','Pulmonology','Radiology','Rheumatology','Urology','Dental Hygiene'].sort((a,b)=>a.localeCompare(b));
 const read = () => getIdeaMateIdeas();
 const save = (items) => localStorage.setItem(IDEA_MATE_STORAGE_KEY, JSON.stringify(items));
+// Apply changes to the stored copy of an idea (read() returns fresh objects, so mutating a rendered idea alone is lost).
+const update = (id, changes) => { const items = read(), item = items.find((x) => x.id === id); if (item) { Object.assign(item, changes); save(items); } };
 const ensureTutorialIdea = (specialty) => {
   const ideas = read();
   if (specialty !== 'General Physician' || ideas.some((idea) => idea.specialty === specialty)) return ideas;
@@ -45,9 +47,9 @@ function discovery(container, idea, openModal, rerender) {
   const card = document.getElementById('ideamate-discovery'); card.style.display = 'block';
   card.innerHTML = `<h3>${escapeHtml(idea.title)}</h3><p class="idea-meta-label">${escapeHtml(idea.category || 'Uncategorized')}${idea.subcategory ? ` · ${escapeHtml(idea.subcategory)}` : ''}</p><p>${escapeHtml(idea.description || 'Add clinical context before converting this into a script.')}</p><button class="btn btn-accent btn-sm" id="discovery-use">I will use this</button> <button class="btn btn-secondary btn-sm" id="discovery-edit">Edit</button> <button class="btn btn-secondary btn-sm" id="discovery-other">Other idea</button> <button class="btn btn-ghost btn-sm" id="discovery-trash">Trash</button>`;
   document.getElementById('discovery-use').onclick = () => { const items=read(), item=items.find((x)=>x.id===idea.id); if(item){item.status='used';item.useCount=(item.useCount||0)+1;item.usedAt=new Date().toISOString();save(items);} openModal('insightCreate',{prefillTitle:idea.title,source:'ideamate'}); };
-  document.getElementById('discovery-edit').onclick = () => { idea.title=window.prompt('Edit idea title',idea.title)||idea.title; save(read()); rerender(); };
+  document.getElementById('discovery-edit').onclick = () => { const title=window.prompt('Edit idea title',idea.title); if(title===null||!title.trim())return; update(idea.id,{title:title.trim()}); rerender(); };
   document.getElementById('discovery-other').onclick = () => document.getElementById('btn-ideamate-random').click();
-  document.getElementById('discovery-trash').onclick = () => { idea.status='trashed'; save(read()); rerender(); };
+  document.getElementById('discovery-trash').onclick = () => { update(idea.id,{status:'trashed'}); rerender(); };
 }
 
 export const IdeaMateView = { render(container, navigateTo, openModal) {
@@ -63,5 +65,5 @@ export const IdeaMateView = { render(container, navigateTo, openModal) {
   document.getElementById('btn-ideamate-new').onclick=()=>openModal('insightCreate',{source:'ideamate'});
   document.getElementById('btn-ideamate-mine').onclick=()=>{container.dataset.ideamateFilter=showingMine?'':'mine';rerender();};
   document.getElementById('btn-ideamate-change').onclick=()=>{localStorage.removeItem(WELCOME);welcome(container,rerender);};
-  document.getElementById('btn-ideamate-random').onclick=()=>{const pool=ideas.filter((x)=>x.status!=='saved');if(!pool.length){showToast(`No fresh ${specialty} ideas are available yet.`,'info');return;}discovery(container,pool[Math.floor(Math.random()*pool.length)],openModal,rerender);};
+  document.getElementById('btn-ideamate-random').onclick=()=>{const pool=ideas.filter((x)=>!x.status||x.status==='fresh');if(!pool.length){showToast(`No fresh ${specialty} ideas are available yet.`,'info');return;}discovery(container,pool[Math.floor(Math.random()*pool.length)],openModal,rerender);};
 } };
