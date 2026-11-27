@@ -93,8 +93,6 @@ export const DashboardView = {
     );
 
     const activeNotes = allNotes.filter((n) => !n.is_archived).slice(0, 2);
-    const interactionRecordedToday = allNotes.some((note) => !note.is_archived && String(note.created_at || '').slice(0, 10) === todayStr);
-    const interactionTaskDone = profile.dailyInteractionTaskDate === todayStr;
 
     let html = `
       <div class="action-deck">
@@ -108,10 +106,6 @@ export const DashboardView = {
             <div class="dashboard-summary-item"><strong>${todayPosts.length}</strong><span>${todayPosts.length === 1 ? 'post scheduled' : 'posts scheduled'}</span></div>
             <div class="dashboard-summary-item"><strong>${pendingScripts.length}</strong><span>${pendingScripts.length === 1 ? 'script to review' : 'scripts to review'}</span></div>
             ${enableFilming ? `<div class="dashboard-summary-item"><strong>${filmingToday}</strong><span>${filmingToday === 1 ? 'post to film today' : 'posts to film today'}</span></div>` : ''}
-          </div>
-          <div class="dashboard-general-task" style="display:flex;align-items:center;gap:10px;margin-top:16px;padding:12px 14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-secondary);">
-            <button type="button" class="dashboard-task-circle ${interactionTaskDone ? 'is-complete' : ''}" id="dash-toggle-interaction-task" aria-label="${interactionTaskDone ? 'Mark interaction task incomplete' : 'Mark interaction task complete'}" style="width:24px;height:24px;border-radius:50%;border:2px solid var(--accent-green);background:${interactionTaskDone ? 'var(--accent-green)' : 'transparent'};color:white;display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;">${interactionTaskDone ? '✓' : ''}</button>
-            <div><strong>General task: record today\'s interaction</strong><div style="font-size:12px;color:var(--text-secondary);">${interactionRecordedToday ? '✓ Interaction recorded today' : 'Record an interaction or quick note today.'}</div></div>
           </div>
         </div>
     `;
@@ -301,11 +295,6 @@ export const DashboardView = {
 
     // Attach Event Listeners
     document.getElementById('dash-zen-record-insight')?.addEventListener('click', () => openModal('insightCreate'));
-    document.getElementById('dash-toggle-interaction-task')?.addEventListener('click', async () => {
-      const nextProfile = { ...profile, dailyInteractionTaskDate: interactionTaskDone ? null : todayStr };
-      await db.saveProfile(nextProfile);
-      DashboardView.render(container, navigateTo, openModal);
-    });
     document.getElementById('dash-btn-start-review')?.addEventListener('click', () => navigateTo('review'));
     document.getElementById('dash-btn-view-schedule')?.addEventListener('click', () => navigateTo('schedule'));
     document.getElementById('dash-btn-view-notes')?.addEventListener('click', () => navigateTo('notes'));

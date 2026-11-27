@@ -26,6 +26,9 @@ class Handler(SimpleHTTPRequestHandler):
                 headers['Depth'] = '1'
             body = data.get('body')
             if body is not None:
+                # http.client encodes str bodies as Latin-1, which fails on emoji
+                # and non-Latin text in backups. Send UTF-8 bytes instead.
+                body = body.encode('utf-8')
                 headers['Content-Type'] = 'application/json; charset=utf-8'
             conn.request(data.get('method', 'GET'), target.path + (('?' + target.query) if target.query else ''), body, headers)
             response = conn.getresponse(); payload = response.read()

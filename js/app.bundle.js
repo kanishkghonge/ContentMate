@@ -15099,7 +15099,7 @@ function saveWebDavSettings(value) { const next = { ...getWebDavSettings(), ...v
 function directoryUrl(s) { const base = String(s.url || '').trim().replace(/\/+$/, ''); if (!base) throw new Error('Enter the WebDAV URL.'); return base; }
 function url(s) { const base = directoryUrl(s); const file = String(s.remoteFile || s.filename || 'contentmate-backup.json').trim().replace(/^\/+/, ''); return `${base}/${file.split('/').map(encodeURIComponent).join('/')}`; }
 async function request(s, method, body, target = url(s)) { if (!s.username || !s.password) throw new Error('Enter the WebDAV username and app password.'); try { // Use the same-origin /api/webdav relay (server.py locally, Cloudflare Pages function in production) whenever the app is served over HTTP(S); browsers block direct Koofr calls via CORS. Only file:// falls back to a direct request.
-const proxy = typeof location !== 'undefined' && /^https?:$/.test(location.protocol); const response = await fetch(proxy ? '/api/webdav' : target, { method: proxy ? 'POST' : method, headers: proxy ? { 'Content-Type': 'application/json' } : { Authorization: `Basic ${btoa(`${s.username}:${s.password}`)}`, ...(method === 'PROPFIND' ? { Depth: '1' } : {}), ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) }, body: proxy ? JSON.stringify({ url: target, username: s.username, password: s.password, method, body }) : body, cache: 'no-store' }); if (!response.ok) throw new Error(`WebDAV ${method} failed (${response.status}).`); return response; } catch (e) { if (e instanceof TypeError) throw new Error('The deployed site cannot reach this WebDAV server directly because of browser CORS. Run server.py locally or deploy its /api/webdav proxy on the same production host.'); throw e; } }
+const proxy = typeof location !== 'undefined' && /^https?:$/.test(location.protocol); const response = await fetch(proxy ? '/api/webdav' : target, { method: proxy ? 'POST' : method, headers: proxy ? { 'Content-Type': 'application/json' } : { Authorization: `Basic ${btoa(`${s.username}:${s.password}`)}`, ...(method === 'PROPFIND' ? { Depth: '1' } : {}), ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) }, body: proxy ? JSON.stringify({ url: target, username: s.username, password: s.password, method, body }) : body, cache: 'no-store' }); if (!response.ok) { const hint = response.status === 401 ? ' Check the username and app password.' : response.status === 404 ? (method === 'GET' ? ' No backup file found yet — push first.' : ' Check the WebDAV URL/folder.') : response.status === 405 && proxy ? ' The /api/webdav relay is not available on this host.' : ''; const detail = proxy ? (await response.text().catch(() => '')).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160) : ''; throw new Error(`WebDAV ${method} failed (${response.status}).${hint}${detail && !hint ? ` ${detail}` : ''}`); } return response; } catch (e) { if (e instanceof TypeError) throw new Error('The deployed site cannot reach this WebDAV server directly because of browser CORS. Run server.py locally or deploy its /api/webdav proxy on the same production host.'); throw e; } }
 async function pushDatabase(s, backup) { await request(s, 'PUT', JSON.stringify(backup, null, 2)); }
 async function pullDatabase(s) { const data = await (await request(s, 'GET')).json().catch(() => null); if (!data || !data.version) throw new Error('The remote file is not a valid Content Mate backup.'); return data; }
 async function testWebDav(s) { await request(s, 'PROPFIND', null, directoryUrl(s)); }
@@ -22219,8 +22219,6 @@ const DashboardView = {
     );
 
     const activeNotes = allNotes.filter((n) => !n.is_archived).slice(0, 2);
-    const interactionRecordedToday = allNotes.some((note) => !note.is_archived && String(note.created_at || '').slice(0, 10) === todayStr);
-    const interactionTaskDone = profile.dailyInteractionTaskDate === todayStr;
 
     let html = `
       <div class="action-deck">
@@ -22234,10 +22232,6 @@ const DashboardView = {
             <div class="dashboard-summary-item"><strong>${todayPosts.length}</strong><span>${todayPosts.length === 1 ? 'post scheduled' : 'posts scheduled'}</span></div>
             <div class="dashboard-summary-item"><strong>${pendingScripts.length}</strong><span>${pendingScripts.length === 1 ? 'script to review' : 'scripts to review'}</span></div>
             ${enableFilming ? `<div class="dashboard-summary-item"><strong>${filmingToday}</strong><span>${filmingToday === 1 ? 'post to film today' : 'posts to film today'}</span></div>` : ''}
-          </div>
-          <div class="dashboard-general-task" style="display:flex;align-items:center;gap:10px;margin-top:16px;padding:12px 14px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-secondary);">
-            <button type="button" class="dashboard-task-circle ${interactionTaskDone ? 'is-complete' : ''}" id="dash-toggle-interaction-task" aria-label="${interactionTaskDone ? 'Mark interaction task incomplete' : 'Mark interaction task complete'}" style="width:24px;height:24px;border-radius:50%;border:2px solid var(--accent-green);background:${interactionTaskDone ? 'var(--accent-green)' : 'transparent'};color:white;display:flex;align-items:center;justify-content:center;cursor:pointer;font-weight:700;">${interactionTaskDone ? '✓' : ''}</button>
-            <div><strong>General task: record today\'s interaction</strong><div style="font-size:12px;color:var(--text-secondary);">${interactionRecordedToday ? '✓ Interaction recorded today' : 'Record an interaction or quick note today.'}</div></div>
           </div>
         </div>
     `;
@@ -22427,11 +22421,6 @@ const DashboardView = {
 
     // Attach Event Listeners
     document.getElementById('dash-zen-record-insight')?.addEventListener('click', () => openModal('insightCreate'));
-    document.getElementById('dash-toggle-interaction-task')?.addEventListener('click', async () => {
-      const nextProfile = { ...profile, dailyInteractionTaskDate: interactionTaskDone ? null : todayStr };
-      await db.saveProfile(nextProfile);
-      DashboardView.render(container, navigateTo, openModal);
-    });
     document.getElementById('dash-btn-start-review')?.addEventListener('click', () => navigateTo('review'));
     document.getElementById('dash-btn-view-schedule')?.addEventListener('click', () => navigateTo('schedule'));
     document.getElementById('dash-btn-view-notes')?.addEventListener('click', () => navigateTo('notes'));
