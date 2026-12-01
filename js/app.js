@@ -17,7 +17,8 @@ import { LibraryView } from './components/library.js';
 import { SettingsView } from './components/settings.js';
 import { IdeaMateView } from './components/ideaMateView.js';
 import { syncInsightToIdeaMate } from './ideamate.js';
-import { WorkflowTutorial } from './tutorial.js';
+import { WorkflowTutorial, IdeaMateTutorial } from './tutorial.js';
+import { showInstallPrompt, showQueuedInstallPrompt } from './installPrompt.js';
 import { rescheduleMissedPosts } from './scheduler.js';
 import { formatDate, getSystemDate, escapeHtml, showToast, copyToClipboard } from './utils.js';
 import { WebDAVClient } from './webdav.js';
@@ -36,6 +37,7 @@ class ContentOSApp {
     this.headerViewTitle = document.getElementById('header-view-title');
     this.headerDate = document.getElementById('header-today-date');
     this.tutorial = new WorkflowTutorial(this);
+    this.ideaMateTutorial = new IdeaMateTutorial(this);
   }
 
   async init() {
@@ -65,6 +67,8 @@ class ContentOSApp {
     // 3. Setup Navigation & Routing
     this.setupNavigation();
     window.addEventListener('contentmate-replay-tutorial', () => this.tutorial.start());
+    window.addEventListener('ideamate-start-tutorial', () => this.ideaMateTutorial.start());
+    window.addEventListener('contentmate-show-install-prompt', () => showInstallPrompt({ force: true }));
     window.addEventListener('doctor-os-system-date-change', () => {
       if (this.headerDate) this.headerDate.textContent = formatDate(getSystemDate());
       this.updateBadges();
@@ -85,6 +89,9 @@ class ContentOSApp {
 
     if (!updatedProfile.onboarded) {
       await this.startOnboarding();
+    } else {
+      // Queued by the tutorial just before it reloaded the page.
+      showQueuedInstallPrompt();
     }
 
     // 7. Update Badge Counts
@@ -124,7 +131,7 @@ class ContentOSApp {
       syncBtn.classList.add('syncing');
       try {
         const res = await WebDAVClient.syncNow();
-        showToast(res.message || 'Synced with cloud.', 'success');
+        showToast(res.message || 'Synced with cloud.', res.action === 'skipped' ? 'info' : 'success');
         this.navigateTo(this.currentView);
         this.updateBadges();
       } catch (err) {
@@ -559,6 +566,7 @@ class ContentOSApp {
       const profile = await db.getProfile();
       await db.saveProfile({ ...profile, tutorialSeen: true, tutorialSkipped: true });
       showToast('You can start the tutorial anytime from Settings.', 'success');
+      showInstallPrompt();
     });
   }
 

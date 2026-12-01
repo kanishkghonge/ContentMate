@@ -15094,30 +15094,141 @@ const db = {
 
 /* js/webdav.js */
 const KEY = 'contentmate.webdav.settings';
-function getWebDavSettings() { try { return { remoteFile: 'contentmate-backup.json', ...JSON.parse(localStorage.getItem(KEY) || '{}') }; } catch (_) { return { remoteFile: 'contentmate-backup.json' }; } }
-function saveWebDavSettings(value) { const next = { ...getWebDavSettings(), ...value }; localStorage.setItem(KEY, JSON.stringify(next)); return next; }
-function directoryUrl(s) { const base = String(s.url || '').trim().replace(/\/+$/, ''); if (!base) throw new Error('Enter the WebDAV URL.'); return base; }
-function url(s) { const base = directoryUrl(s); const file = String(s.remoteFile || s.filename || 'contentmate-backup.json').trim().replace(/^\/+/, ''); return `${base}/${file.split('/').map(encodeURIComponent).join('/')}`; }
-async function request(s, method, body, target = url(s)) { if (!s.username || !s.password) throw new Error('Enter the WebDAV username and app password.'); try { // Use the same-origin /api/webdav relay (server.py locally, Cloudflare Pages function in production) whenever the app is served over HTTP(S); browsers block direct Koofr calls via CORS. Only file:// falls back to a direct request.
-const proxy = typeof location !== 'undefined' && /^https?:$/.test(location.protocol); const response = await fetch(proxy ? '/api/webdav' : target, { method: proxy ? 'POST' : method, headers: proxy ? { 'Content-Type': 'application/json' } : { Authorization: `Basic ${btoa(`${s.username}:${s.password}`)}`, ...(method === 'PROPFIND' ? { Depth: '1' } : {}), ...(body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) }, body: proxy ? JSON.stringify({ url: target, username: s.username, password: s.password, method, body }) : body, cache: 'no-store' }); if (!response.ok) { const hint = response.status === 401 ? ' Check the username and app password.' : response.status === 404 ? (method === 'GET' ? ' No backup file found yet — push first.' : ' Check the WebDAV URL/folder.') : response.status === 405 && proxy ? ' The /api/webdav relay is not available on this host.' : ''; const detail = proxy ? (await response.text().catch(() => '')).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160) : ''; throw new Error(`WebDAV ${method} failed (${response.status}).${hint}${detail && !hint ? ` ${detail}` : ''}`); } return response; } catch (e) { if (e instanceof TypeError) throw new Error('The deployed site cannot reach this WebDAV server directly because of browser CORS. Run server.py locally or deploy its /api/webdav proxy on the same production host.'); throw e; } }
+const DEFAULT_FILE = 'contentmate-backup.json';
+
+function getWebDavSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (_) { saved = {}; }
+  // Older saves used `filename`; `remoteFile` is the single source of truth now.
+  return { ...saved, remoteFile: saved.remoteFile || saved.filename || DEFAULT_FILE };
+}
+
+function saveWebDavSettings(value) {
+  const next = { ...getWebDavSettings(), ...value };
+  next.remoteFile = String(value.remoteFile || value.filename || next.remoteFile || DEFAULT_FILE).trim() || DEFAULT_FILE;
+  delete next.filename;
+  localStorage.setItem(KEY, JSON.stringify(next));
+  window.dispatchEvent(new CustomEvent('contentmate-webdav-status-change'));
+  return next;
+}
+
+function directoryUrl(s) {
+  const base = String(s.url || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('Enter the WebDAV URL.');
+  return base;
+}
+
+function fileUrl(s) {
+  const file = String(s.remoteFile || s.filename || DEFAULT_FILE).trim().replace(/^\/+/, '');
+  return `${directoryUrl(s)}/${file.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+/** Basic auth header, UTF-8 safe (plain btoa throws on non-ASCII passwords). */
+function authHeader(s) {
+  const bytes = new TextEncoder().encode(`${s.username}:${s.password}`);
+  let bin = '';
+  bytes.forEach((b) => { bin += String.fromCharCode(b); });
+  return `Basic ${btoa(bin)}`;
+}
+
+function describeFailure(method, status, detail = '') {
+  const hint = status === 401 ? 'Check the username and app password.'
+    : status === 403 ? 'The server refused access. Check write permissions for this folder.'
+    : status === 404 ? (method === 'GET' ? 'No backup file found yet. Push first.' : 'Folder not found. Check the WebDAV URL; the folder must already exist.')
+    : status === 409 ? 'The folder in the WebDAV URL does not exist yet. Create it first.'
+    : detail;
+  return `WebDAV ${method} failed (${status}).${hint ? ` ${hint}` : ''}`;
+}
+
+/**
+ * Same approach as LeadMate: call the WebDAV server directly from the browser.
+ * That works for any server that allows browser (CORS) access. Only if the
+ * browser blocks the direct call do we fall back to the same-origin
+ * /api/webdav relay (server.py locally), when one exists on this host.
+ */
+async function request(s, method, body, target = fileUrl(s)) {
+  if (!s.username || !s.password) throw new Error('Enter the WebDAV username and app password.');
+
+  const headers = { Authorization: authHeader(s) };
+  if (method === 'PROPFIND') headers.Depth = '0';
+  if (body) headers['Content-Type'] = 'application/json; charset=utf-8';
+
+  try {
+    const response = await fetch(target, { method, headers, body: body || undefined, cache: 'no-store' });
+    if (!response.ok) throw new Error(describeFailure(method, response.status));
+    return response;
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error; // a real HTTP error from the server
+  }
+
+  // Direct call was blocked (CORS / network). Try the relay if this page is served over HTTP(S).
+  const canRelay = typeof location !== 'undefined' && /^https?:$/.test(location.protocol);
+  if (canRelay) {
+    let relay;
+    try {
+      relay = await fetch('/api/webdav', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: target, username: s.username, password: s.password, method, body }),
+        cache: 'no-store'
+      });
+    } catch (_) { relay = null; }
+    if (relay && relay.ok) return relay;
+    if (relay && ![404, 405, 501].includes(relay.status)) {
+      const detail = (await relay.text().catch(() => '')).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+      throw new Error(describeFailure(method, relay.status, detail));
+    }
+  }
+  throw new Error('Could not reach the WebDAV server from this browser: it blocks direct browser access (CORS). Use the same WebDAV URL that works in LeadMate, or run ContentMate locally with server.py.');
+}
+
 async function pushDatabase(s, backup) { await request(s, 'PUT', JSON.stringify(backup, null, 2)); }
-async function pullDatabase(s) { const data = await (await request(s, 'GET')).json().catch(() => null); if (!data || !data.version) throw new Error('The remote file is not a valid Content Mate backup.'); return data; }
+
+async function pullDatabase(s) {
+  const data = await (await request(s, 'GET')).json().catch(() => null);
+  if (!data || !data.version) throw new Error('The remote file is not a valid Content Mate backup.');
+  return data;
+}
+
 async function testWebDav(s) { await request(s, 'PROPFIND', null, directoryUrl(s)); }
+
+function isEmptyWorkspace(backup) {
+  return !['notes', 'insights', 'scripts', 'scheduledReels', 'ideaMateIdeas'].some((k) => Array.isArray(backup?.[k]) && backup[k].length > 0);
+}
+
+function markSynced(action) {
+  const s = getWebDavSettings();
+  localStorage.setItem(KEY, JSON.stringify({ ...s, lastSync: new Date().toISOString(), lastSyncAction: action }));
+  window.dispatchEvent(new CustomEvent('contentmate-webdav-synced'));
+}
 
 // Public facade used by the app shell and Settings. WebDAV is optional: all
 // callers only touch this facade when sync is explicitly configured.
 const WebDAVClient = {
   getConfig() { return getWebDavSettings(); },
   isConfigured() { const s = getWebDavSettings(); return Boolean(s.url && s.username && s.password); },
-  saveConfig(value) { return saveWebDavSettings({ ...value, remoteFile: value.remoteFile || value.filename }); },
+  saveConfig(value) { return saveWebDavSettings(value); },
   clearConfig() { localStorage.removeItem(KEY); window.dispatchEvent(new CustomEvent('contentmate-webdav-status-change')); },
   async testConnection(config = getWebDavSettings()) { await testWebDav(config); return { message: 'Successfully connected to WebDAV server.' }; },
-  async pushToCloud() { await pushDatabase(getWebDavSettings(), await db.exportFullDatabase()); return { message: 'Workspace uploaded successfully.' }; },
-  async pullFromCloud() { const backup = await pullDatabase(getWebDavSettings()); await db.resetAllData(); await db.importFullDatabase(backup); return { found: true, message: 'Workspace downloaded successfully.' }; },
-  async syncNow() { await this.pushToCloud(); return { action: 'pushed', message: 'Workspace synced successfully.' }; },
+  async pushToCloud() { await pushDatabase(getWebDavSettings(), await db.exportFullDatabase()); markSynced('push'); return { message: 'Workspace uploaded successfully.' }; },
+  async pullFromCloud() {
+    const backup = await pullDatabase(getWebDavSettings());
+    await db.resetAllData();
+    await db.importFullDatabase(backup);
+    markSynced('pull');
+    return { found: true, message: 'Workspace downloaded successfully.' };
+  },
+  async syncNow() {
+    const local = await db.exportFullDatabase();
+    // An empty workspace (new device, fresh browser) must never overwrite a real cloud backup.
+    if (isEmptyWorkspace(local)) return { action: 'skipped', message: 'Nothing to upload yet. Use Pull from Cloud to restore your workspace on this device.' };
+    await pushDatabase(getWebDavSettings(), local);
+    markSynced('push');
+    return { action: 'pushed', message: 'Workspace synced successfully.' };
+  },
   scheduleAutoPush() {
     const config = getWebDavSettings();
-    if (config.autoSync && this.isConfigured()) this.pushToCloud().catch((error) => console.warn('[WebDAV auto-sync]', error.message));
+    if (config.autoSync && this.isConfigured()) this.syncNow().catch((error) => console.warn('[WebDAV auto-sync]', error.message));
   }
 };
 
@@ -15440,6 +15551,126 @@ function setDevToolsEnabled(enabled) {
     sessionStorage.removeItem(DEV_TOOLS_STORAGE_KEY);
   }
   window.dispatchEvent(new CustomEvent('doctor-os-dev-tools-change', { detail: { enabled } }));
+}
+
+/* js/installPrompt.js */
+/** "Add to Home Screen" guide shown after the tutorial (or when it is declined). */
+
+const PENDING_KEY = 'contentmate_install_prompt_pending';
+const DISMISSED_KEY = 'contentmate_install_prompt_dismissed';
+
+// Chrome on Android fires this when the app can be installed directly.
+let deferredInstallEvent = null;
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  deferredInstallEvent = event;
+});
+window.addEventListener('appinstalled', () => {
+  deferredInstallEvent = null;
+  localStorage.setItem(DISMISSED_KEY, '1');
+});
+
+const isRunningAsInstalledApp = () =>
+  window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true;
+
+const detectPlatform = () => {
+  const ua = navigator.userAgent || '';
+  // iPadOS 13+ reports itself as a Mac, so check for touch support too.
+  if (/iPhone|iPad|iPod/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'ios';
+  if (/Android/i.test(ua)) return 'android';
+  return 'desktop';
+};
+
+/** Remember to show the guide on the next page load (the tutorial reloads the page when it ends). */
+function queueInstallPrompt() {
+  if (isRunningAsInstalledApp() || localStorage.getItem(DISMISSED_KEY)) return;
+  localStorage.setItem(PENDING_KEY, '1');
+}
+
+/** Shows the guide if one was queued before the last reload. */
+function showQueuedInstallPrompt() {
+  if (!localStorage.getItem(PENDING_KEY)) return;
+  localStorage.removeItem(PENDING_KEY);
+  setTimeout(() => showInstallPrompt(), 600);
+}
+
+const ANDROID_STEPS = `
+  <ol class="install-steps">
+    <li>Open Content Mate in <strong>Chrome</strong>.</li>
+    <li>Tap the <strong>⋮ menu</strong> in the top-right corner.</li>
+    <li>Tap <strong>Add to Home screen</strong> (or <strong>Install app</strong>).</li>
+    <li>Tap <strong>Add</strong> / <strong>Install</strong> to confirm.</li>
+  </ol>`;
+
+const IOS_STEPS = `
+  <ol class="install-steps">
+    <li>Open Content Mate in <strong>Safari</strong>.</li>
+    <li>Tap the <strong>Share</strong> button <span class="install-share-icon" aria-hidden="true">⍐</span> (square with an arrow, at the bottom of the screen).</li>
+    <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+    <li>Tap <strong>Add</strong> in the top-right corner.</li>
+  </ol>
+  <p class="install-note">Using Chrome on iPhone? Tap the Share icon in the address bar, then <strong>Add to Home Screen</strong>.</p>`;
+
+/**
+ * @param {{ force?: boolean }} options  force: show even if dismissed before
+ *   (used by the Settings button).
+ */
+function showInstallPrompt({ force = false } = {}) {
+  if (!force && (isRunningAsInstalledApp() || localStorage.getItem(DISMISSED_KEY))) return;
+  document.querySelector('.install-prompt-overlay')?.remove();
+
+  const platform = detectPlatform();
+  const sections = [
+    { id: 'android', label: 'Android', icon: '🤖', steps: ANDROID_STEPS },
+    { id: 'ios', label: 'iPhone & iPad', icon: '🍎', steps: IOS_STEPS }
+  ];
+  // Put the reader's own device first and open it; the other stays collapsed.
+  if (platform === 'ios') sections.reverse();
+  const openId = platform === 'desktop' ? null : platform;
+
+  const overlay = document.createElement('div');
+  overlay.className = 'tutorial-prompt-overlay install-prompt-overlay';
+  overlay.innerHTML = `
+    <div class="tutorial-prompt-card install-prompt-card" role="dialog" aria-modal="true" aria-labelledby="install-prompt-title">
+      <button class="install-prompt-close" type="button" aria-label="Close" data-install-close>✕</button>
+      <div class="install-prompt-icon"><img src="cmlogo.png" alt=""></div>
+      <h3 id="install-prompt-title">Add Content Mate to your home screen</h3>
+      <p>Open it in one tap, full screen like an app, so you can catch an idea between patients before it slips away.</p>
+      ${deferredInstallEvent ? '<button class="btn btn-primary install-now-btn" type="button" data-install-now>Install now</button>' : ''}
+      ${platform === 'desktop' ? '<p class="install-note install-desktop-note">On a computer? Look for the install icon at the right end of the address bar. Then open this page on your phone and follow the steps below.</p>' : ''}
+      <div class="install-sections">
+        ${sections.map((section) => `
+          <details class="install-section" ${section.id === openId ? 'open' : ''}>
+            <summary>${section.icon ? `<span aria-hidden="true">${section.icon}</span>` : ''}<strong>${section.label}</strong>${section.id === platform ? '<span class="install-your-device">Your device</span>' : ''}</summary>
+            ${section.steps}
+          </details>`).join('')}
+      </div>
+      <div class="tutorial-prompt-actions">
+        <button class="btn btn-ghost" type="button" data-install-close>Not now</button>
+        <button class="btn btn-primary" type="button" data-install-done>I've added it</button>
+      </div>
+      <p class="tutorial-prompt-hint">You can find these steps anytime in Settings.</p>
+    </div>`;
+  document.body.appendChild(overlay);
+
+  const close = () => {
+    // Crossing it out counts as an answer: do not show it automatically again.
+    localStorage.setItem(DISMISSED_KEY, '1');
+    document.removeEventListener('keydown', onKey);
+    overlay.remove();
+  };
+  const onKey = (event) => { if (event.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelectorAll('[data-install-close], [data-install-done]').forEach((button) => button.addEventListener('click', close));
+  overlay.querySelector('[data-install-now]')?.addEventListener('click', async () => {
+    const event = deferredInstallEvent;
+    if (!event) return;
+    deferredInstallEvent = null;
+    event.prompt();
+    await event.userChoice.catch(() => null);
+    close();
+  });
 }
 
 /* js/ideamate.js */
@@ -25100,7 +25331,7 @@ const SettingsView = {
             <div class="settings-choice"><input type="checkbox" id="setting-enable-filming" ${profile.enableFilmingWorkflow ? 'checked' : ''}><div><label for="setting-enable-filming">Enable filming status workflow</label><p>Show filming queues and “Mark filmed” actions before posting.</p></div></div>
             <div class="settings-choice" style="margin-top:16px;"><input type="checkbox" id="setting-enable-trial-reels" ${profile.enableTrialReelWorkflow !== false ? 'checked' : ''}><div><label for="setting-enable-trial-reels">Enable trial reels and performance evaluation</label><p>Test accepted scripts as trial reels, then request a 3-day performance check and main-reel decision. Turn this off for a simpler publishing workflow.</p></div></div>
             <div class="settings-choice" style="margin-top:16px;"><input type="checkbox" id="setting-enable-mirrored-trials" ${profile.enableMirroredTrialWorkflow === true ? 'checked' : ''}><div><label for="setting-enable-mirrored-trials">Create mirrored trial reels</label><p>Also schedule an editable second version of each trial. Versions are sprinkled apart so one script can become a trial, mirrored trial, and (if it wins) a main reel.</p></div></div>
-            <div class="form-group" style="margin-top:16px; margin-bottom:0;"><label class="form-label" for="setting-missed-post-mode">When a post is missed</label><select id="setting-missed-post-mode" class="form-select"><option value="manual" ${(profile.missedPostRescheduleMode || 'manual') === 'manual' ? 'selected' : ''}>Ask me first</option><option value="auto" ${profile.missedPostRescheduleMode === 'auto' ? 'selected' : ''}>Automatically reschedule</option></select><p class="settings-helper">Automatic mode moves only missed posts and leaves filmed reels in place.</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-replay-tutorial">Replay guided tutorial</button></div>
+            <div class="form-group" style="margin-top:16px; margin-bottom:0;"><label class="form-label" for="setting-missed-post-mode">When a post is missed</label><select id="setting-missed-post-mode" class="form-select"><option value="manual" ${(profile.missedPostRescheduleMode || 'manual') === 'manual' ? 'selected' : ''}>Ask me first</option><option value="auto" ${profile.missedPostRescheduleMode === 'auto' ? 'selected' : ''}>Automatically reschedule</option></select><p class="settings-helper">Automatic mode moves only missed posts and leaves filmed reels in place.</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-replay-tutorial">Replay guided tutorial</button><button class="btn btn-secondary btn-sm" id="btn-show-install-guide">Add to home screen</button></div>
           </section>
 
           <!-- WebDAV Cloud Sync Card -->
@@ -25119,8 +25350,8 @@ const SettingsView = {
               <div class="settings-form-grid">
                 <div class="form-group full-width">
                   <label class="form-label" for="webdav-url">WebDAV Server Directory URL</label>
-                  <input type="url" id="webdav-url" class="form-input" placeholder="https://cloud.example.com/remote.php/dav/files/user/ContentMate/" value="${escapeHtml(webdavConfig.url || '')}">
-                  <p class="settings-helper">URL of your WebDAV directory. Examples: Nextcloud, ownCloud, NAS WebDAV, or self-hosted server.</p>
+                  <input type="url" id="webdav-url" class="form-input" placeholder="https://app.koofr.net/dav/Koofr/ContentMate/" value="${escapeHtml(webdavConfig.url || '')}">
+                  <p class="settings-helper">URL of your WebDAV folder (the folder must already exist). Use the same server, username and app password that work in LeadMate.</p>
                 </div>
                 <div class="form-group">
                   <label class="form-label" for="webdav-user">Username</label>
@@ -25132,7 +25363,7 @@ const SettingsView = {
                 </div>
                 <div class="form-group">
                   <label class="form-label" for="webdav-filename">Remote Sync File Name</label>
-                  <input type="text" id="webdav-filename" class="form-input" value="${escapeHtml(webdavConfig.filename || 'contentmate-data.json')}">
+                  <input type="text" id="webdav-filename" class="form-input" value="${escapeHtml(webdavConfig.remoteFile || 'contentmate-backup.json')}">
                 </div>
                 <div class="form-group">
                   <div class="settings-choice" style="margin-top:22px;">
@@ -25168,11 +25399,6 @@ const SettingsView = {
           </section>
 
           <section class="card settings-card">${cardHead('↥', 'Backup & restore', 'Your workspace stays in this browser. Save a JSON backup before changing devices or resetting data.')}<div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-export-json">Export backup</button><button class="btn btn-secondary btn-sm" id="btn-import-json-trigger">Restore backup</button><input type="file" id="input-file-backup" accept=".json,application/json" class="hidden"></div></section>
-
-          <section class="card settings-card settings-card-wide" id="webdav-sync-card">
-            ${cardHead('☁', 'Koofr / WebDAV sync', 'Use a Koofr app password. Your password is kept only in this browser.')}
-            <div class="settings-form-grid"><div class="form-group"><label class="form-label" for="webdav-url">WebDAV URL</label><input id="webdav-url" class="form-input" value="${escapeHtml(webdav.url || 'https://app.koofr.net/dav')}"></div><div class="form-group"><label class="form-label" for="webdav-file">Remote file path</label><input id="webdav-file" class="form-input" value="${escapeHtml(webdav.remoteFile || 'contentmate-backup.json')}"></div><div class="form-group"><label class="form-label" for="webdav-user">Koofr username</label><input id="webdav-user" class="form-input" autocomplete="username" value="${escapeHtml(webdav.username || '')}"></div><div class="form-group"><label class="form-label" for="webdav-pass">App password</label><input id="webdav-pass" type="password" class="form-input" autocomplete="current-password" value="${escapeHtml(webdav.password || '')}"></div></div><p class="settings-helper">Create an app password in Koofr. The remote folder must already exist.</p><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-webdav-test">Test connection</button><button class="btn btn-primary btn-sm" id="btn-webdav-push">Push current data</button><button class="btn btn-secondary btn-sm" id="btn-webdav-pull">Pull remote data</button></div>
-          </section>
 
           <section class="card settings-card settings-support-card">
             ${cardHead('📞', 'Call/Text the Founder', 'Need to shout at the person who made this stupid app? Or want to thank them for helping you script your reels? I\'m all ears, any feature request feedback is welcome.')}
@@ -25247,13 +25473,14 @@ const SettingsView = {
     });
     document.getElementById('setting-missed-post-mode')?.addEventListener('change', (event) => saveProfile({ missedPostRescheduleMode: event.target.value }, 'Missed-post preference saved.'));
     document.getElementById('btn-replay-tutorial')?.addEventListener('click', () => window.dispatchEvent(new Event('contentmate-replay-tutorial')));
+    document.getElementById('btn-show-install-guide')?.addEventListener('click', () => window.dispatchEvent(new Event('contentmate-show-install-prompt')));
 
     // WebDAV Form & Action Listeners
     const getWebDavFormValues = () => ({
       url: document.getElementById('webdav-url')?.value.trim() || '',
       username: document.getElementById('webdav-user')?.value.trim() || '',
       password: document.getElementById('webdav-pass')?.value || '',
-      filename: document.getElementById('webdav-filename')?.value.trim() || 'contentmate-data.json',
+      remoteFile: document.getElementById('webdav-filename')?.value.trim() || 'contentmate-backup.json',
       autoSync: Boolean(document.getElementById('webdav-autosync')?.checked)
     });
 
@@ -25292,7 +25519,7 @@ const SettingsView = {
       if (syncBtn) { syncBtn.disabled = true; syncBtn.textContent = 'Syncing...'; }
       try {
         const result = await WebDAVClient.syncNow();
-        showToast(result.message || 'Sync completed successfully.', 'success');
+        showToast(result.message || 'Sync completed successfully.', result.action === 'skipped' ? 'info' : 'success');
         this.render(container, navigateTo);
       } catch (err) {
         showToast(`Sync failed: ${err.message}`, 'error');
@@ -25361,10 +25588,6 @@ const SettingsView = {
     document.getElementById('btn-export-json')?.addEventListener('click', async () => { const backup = await db.exportFullDatabase(); const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = `doctor-content-os-backup-${new Date().toISOString().slice(0, 10)}.json`; link.click(); URL.revokeObjectURL(url); showToast('Backup JSON downloaded.', 'success'); });
     document.getElementById('btn-import-json-trigger')?.addEventListener('click', () => document.getElementById('input-file-backup')?.click());
     document.getElementById('input-file-backup')?.addEventListener('change', async (event) => { const file = event.target.files[0]; if (!file) return; try { await db.importFullDatabase(JSON.parse(await file.text())); showToast('Workspace restored from JSON.', 'success'); navigateTo('dashboard'); } catch (error) { showToast(`Restore failed: ${error.message}`, 'error'); } });
-    const readWebDavForm = () => saveWebDavSettings({ url: document.getElementById('webdav-url').value, remoteFile: document.getElementById('webdav-file').value, username: document.getElementById('webdav-user').value, password: document.getElementById('webdav-pass').value });
-    document.getElementById('btn-webdav-test')?.addEventListener('click', async () => { try { await testWebDav(readWebDavForm()); showToast('WebDAV connection succeeded.', 'success'); } catch (error) { showToast(error.message, 'error'); } });
-    document.getElementById('btn-webdav-push')?.addEventListener('click', async () => { try { const s = readWebDavForm(); await pushDatabase(s, await db.exportFullDatabase()); showToast('Current workspace pushed to Koofr.', 'success'); } catch (error) { showToast(error.message, 'error'); } });
-    document.getElementById('btn-webdav-pull')?.addEventListener('click', async () => { if (!confirm('Replace this browser workspace with the remote backup?')) return; try { const s = readWebDavForm(); const backup = await pullDatabase(s); await db.resetAllData(); await db.importFullDatabase(backup); showToast('Workspace pulled from Koofr.', 'success'); navigateTo('dashboard'); } catch (error) { showToast(error.message, 'error'); } });
     document.getElementById('btn-reset-all-data')?.addEventListener('click', async () => { if (confirm('Delete all workspace data? This cannot be undone.')) { await db.resetAllData(); showToast('Workspace reset.', 'info'); window.location.reload(); } });
   }
 };
@@ -25396,21 +25619,11 @@ function welcome(container, rerender) {
   select.setAttribute('list', 'ideamate-specialty-options');
   select.oninput = () => { const exact = SPECIALTIES.find((s) => s.toLowerCase() === select.value.trim().toLowerCase()); document.getElementById('ideamate-begin').disabled = !exact; if (exact) select.value = exact; };
   select.onchange = () => { document.getElementById('ideamate-begin').disabled = !select.value; document.getElementById('ideamate-specialty-message').textContent = select.value ? `We’ll load ${select.value} ideas when available.` : ''; };
-  document.getElementById('ideamate-begin').onclick = () => { localStorage.setItem(WELCOME,'1'); localStorage.setItem('ideamate_specialty',select.value); ensureTutorialIdea(select.value); rerender(); tutorial(); };
+  document.getElementById('ideamate-begin').onclick = () => { localStorage.setItem(WELCOME,'1'); localStorage.setItem('ideamate_specialty',select.value); ensureTutorialIdea(select.value); rerender(); if(!localStorage.getItem('ideamate_tutorial_seen')) startTour(); };
 }
 
-function tutorial() {
-  const steps = [
-    ['Ideas are recorded here', 'Use Record an idea whenever something comes to mind. Ideas from Contentmate and your own notes can live in this database.'],
-    ['See the full trail', 'The table shows your ideas, specialty, status, and use count. Save ideas for later; used ideas stay marked so they do not keep returning.'],
-    ['Give me an idea', 'When you have time, press Give me an idea to get a random unused idea. Choose I will use this when you want to turn it into content.'],
-    ['Turn an idea into a script', 'Using an idea opens the Contentmate workflow, where you add clinical context and generate the script prompt pack.']
-  ];
-  let index=0; const overlay=document.createElement('div'); overlay.className='tutorial-prompt-overlay'; overlay.innerHTML=`<div class="tutorial-prompt-card"><p class="settings-eyebrow">IdeaMate tutorial</p><h3 id="ideamate-tutorial-title"></h3><p id="ideamate-tutorial-body"></p><div class="tutorial-prompt-actions"><button class="btn btn-ghost" id="ideamate-tutorial-skip">Exit</button><button class="btn btn-primary" id="ideamate-tutorial-next">Next</button></div></div>`; document.body.appendChild(overlay);
-  const render=()=>{document.getElementById('ideamate-tutorial-title').textContent=steps[index][0];document.getElementById('ideamate-tutorial-body').textContent=steps[index][1];document.getElementById('ideamate-tutorial-next').textContent=index===steps.length-1?'Revise this in Contentmate':'Next';};
-  document.getElementById('ideamate-tutorial-next').onclick=()=>{if(index===steps.length-1){overlay.remove();window.dispatchEvent(new Event('contentmate-replay-tutorial'));}else{index++;render();}};
-  document.getElementById('ideamate-tutorial-skip').onclick=()=>{overlay.remove();}; render();
-}
+// The tour is the shared spotlight tutorial (IdeaMateTutorial in tutorial.js), started by the app.
+const startTour = () => window.dispatchEvent(new Event('ideamate-start-tutorial'));
 
 function discovery(container, idea, openModal, rerender) {
   const card = document.getElementById('ideamate-discovery'); card.style.display = 'block';
@@ -25427,11 +25640,12 @@ const IdeaMateView = { render(container, navigateTo, openModal) {
   const specialty=localStorage.getItem('ideamate_specialty')||'', all=ensureTutorialIdea(specialty), showingMine=container.dataset.ideamateFilter==='mine';
   const ideas=matches(all,specialty).filter((x)=>x.status!=='trashed'&&(!showingMine||x.isUserCreated===true));
   const count=(s)=>ideas.filter((x)=>x.status===s).length;
-  container.innerHTML=`<div class="settings-shell"><header class="settings-hero"><p class="settings-eyebrow">IdeaMate · ${escapeHtml(specialty||'All specialties')}</p><h2 class="settings-title">Your idea bank</h2><p class="settings-subtitle">Record every idea, see what has been used, and turn a strong idea into a script when you have time.</p><div class="flex gap-2" style="flex-wrap:wrap"><button class="btn btn-primary" id="btn-ideamate-new">Record an idea</button><button class="btn btn-accent" id="btn-ideamate-random">Give me an idea</button><button class="btn btn-secondary" id="btn-ideamate-mine">${showingMine?'Show all ideas':'Show my ideas'}</button><button class="btn btn-ghost" id="btn-ideamate-change">Change specialty</button></div></header><div class="ideamate-stats"><div class="ideamate-stat"><span>Ideas shown</span><strong>${ideas.length}</strong></div><div class="ideamate-stat"><span>Fresh</span><strong>${count('fresh')+ideas.filter((x)=>!x.status).length}</strong></div><div class="ideamate-stat"><span>Saved</span><strong>${count('saved')}</strong></div><div class="ideamate-stat"><span>Used</span><strong>${count('used')}</strong></div><div class="ideamate-stat"><span>Trash</span><strong>${all.filter((x)=>x.status==='trashed').length}</strong></div></div><section class="card" id="ideamate-discovery" style="display:none;margin:18px 0;padding:18px"></section><section class="card" id="ideamate-table" style="padding:18px;overflow:auto"></section></div>`;
+  container.innerHTML=`<div class="settings-shell"><header class="settings-hero"><p class="settings-eyebrow">IdeaMate · ${escapeHtml(specialty||'All specialties')}</p><h2 class="settings-title">Your idea bank</h2><p class="settings-subtitle">Record every idea, see what has been used, and turn a strong idea into a script when you have time.</p><div class="flex gap-2" style="flex-wrap:wrap"><button class="btn btn-primary" id="btn-ideamate-new">Record an idea</button><button class="btn btn-accent" id="btn-ideamate-random">Give me an idea</button><button class="btn btn-secondary" id="btn-ideamate-mine">${showingMine?'Show all ideas':'Show my ideas'}</button><button class="btn btn-ghost" id="btn-ideamate-change">Change specialty</button><button class="btn btn-ghost" id="btn-ideamate-tour">Take the tour</button></div></header><div class="ideamate-stats"><div class="ideamate-stat"><span>Ideas shown</span><strong>${ideas.length}</strong></div><div class="ideamate-stat"><span>Fresh</span><strong>${count('fresh')+ideas.filter((x)=>!x.status).length}</strong></div><div class="ideamate-stat"><span>Saved</span><strong>${count('saved')}</strong></div><div class="ideamate-stat"><span>Used</span><strong>${count('used')}</strong></div><div class="ideamate-stat"><span>Trash</span><strong>${all.filter((x)=>x.status==='trashed').length}</strong></div></div><section class="card" id="ideamate-discovery" style="display:none;margin:18px 0;padding:18px"></section><section class="card" id="ideamate-table" style="padding:18px;overflow:auto"></section></div>`;
   const table=document.getElementById('ideamate-table');
   if(!ideas.length) table.innerHTML=`<div class="text-center" style="padding:30px;color:var(--text-tertiary)">We don’t have ${escapeHtml(specialty)} ideas yet, but we might soon. You can record your own idea now.</div>`;
   else { table.innerHTML='<h3>Ideas in this database</h3><p style="color:var(--text-secondary);font-size:13px">Used ideas stay tracked so they do not keep coming back.</p><table style="width:100%;min-width:680px;border-collapse:collapse"><thead><tr><th style="text-align:left">Idea</th><th>Status</th><th>Used</th><th>Actions</th></tr></thead><tbody id="ideamate-rows"></tbody></table>'; const rows=document.getElementById('ideamate-rows'); ideas.forEach((idea)=>{const row=document.createElement('tr');row.style.borderTop='1px solid var(--border-subtle)';row.innerHTML=`<td style="padding:12px 0"><strong>${escapeHtml(idea.title)}</strong><div style="font-size:12px;color:var(--text-tertiary)">${escapeHtml(idea.category||'Uncategorized')}</div><div style="font-size:12px;color:var(--text-tertiary)">${escapeHtml(idea.description||'')}</div></td><td>${escapeHtml(idea.status||'fresh')}</td><td>${idea.useCount||0}</td><td><button class="btn btn-accent btn-sm" data-use>Use</button> <button class="btn btn-secondary btn-sm" data-save>${idea.status==='saved'?'Unsave':'Save'}</button> <button class="btn btn-ghost btn-sm" data-edit>Edit</button></td>`;row.querySelector('[data-use]').onclick=()=>discovery(container,idea,openModal,rerender);row.querySelector('[data-save]').onclick=()=>{idea.status=idea.status==='saved'?'fresh':'saved';save(all);rerender();};row.querySelector('[data-edit]').onclick=()=>{const title=window.prompt('Edit idea title',idea.title);if(title===null)return;const description=window.prompt('Edit idea description',idea.description||'');const category=window.prompt('Edit category',idea.category||'');const subcategory=window.prompt('Edit subcategory',idea.subcategory||'');idea.title=title.trim()||idea.title;idea.description=description===null?idea.description:description.trim();idea.category=category===null?idea.category:category.trim();idea.subcategory=subcategory===null?idea.subcategory:subcategory.trim();save(all);rerender();};rows.appendChild(row);});}
   document.getElementById('btn-ideamate-new').onclick=()=>openModal('insightCreate',{source:'ideamate'});
+  document.getElementById('btn-ideamate-tour').onclick=startTour;
   document.getElementById('btn-ideamate-mine').onclick=()=>{container.dataset.ideamateFilter=showingMine?'':'mine';rerender();};
   document.getElementById('btn-ideamate-change').onclick=()=>{localStorage.removeItem(WELCOME);welcome(container,rerender);};
   document.getElementById('btn-ideamate-random').onclick=()=>{const pool=ideas.filter((x)=>!x.status||x.status==='fresh');if(!pool.length){showToast(`No fresh ${specialty} ideas are available yet.`,'info');return;}discovery(container,pool[Math.floor(Math.random()*pool.length)],openModal,rerender);};
@@ -25439,6 +25653,7 @@ const IdeaMateView = { render(container, navigateTo, openModal) {
 
 /* js/tutorial.js */
 /** Guided first-use tour. It points at, and waits for, the real application controls. */
+
 
 
 
@@ -25461,6 +25676,11 @@ class WorkflowTutorial {
     this.step = 0;
     this.completed = false;
     this.handlers = [];
+    // Overlay-wide listeners (resize/scroll) that survive step changes.
+    this.persistentHandlers = [];
+    // Steps 0–18 in next(); the wake-up screen before them is not counted.
+    this.totalSteps = 19;
+    this.exitMessage = 'Are you sure you want to exit the tutorial? You can restart it anytime from Settings.';
   }
 
   async start() {
@@ -25470,6 +25690,13 @@ class WorkflowTutorial {
     const [initialScripts, initialInsights] = await Promise.all([db.getScripts(), db.getInsights()]);
     this.tutorialInitialScriptIds = new Set(initialScripts.map((script) => script.id));
     this.tutorialInitialInsightIds = new Set(initialInsights.map((insight) => insight.id));
+    this.mount();
+    this.showWakeup();
+  }
+
+  /** Builds the overlay (shade, highlight ring, movable card). */
+  mount() {
+    document.querySelector('.workflow-tutorial')?.remove();
     this.cleanup();
     this.step = 0;
     this.completed = false;
@@ -25488,14 +25715,34 @@ class WorkflowTutorial {
         this.positionCardAwayFromTarget(rect);
       }
     };
-    this.listen(window, 'resize', this.resizeHandler);
-    
-    this.showWakeup();
+    this.listenPersistent(window, 'resize', this.resizeHandler);
+    this.trackScroll();
+  }
+
+  /** Keeps the ring on the highlighted control when the page or a panel scrolls. */
+  trackScroll() {
+    let queued = false;
+    this.listenPersistent(document, 'scroll', () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        const target = [...document.querySelectorAll('.workflow-tutorial-target')].find((node) => node.offsetParent !== null);
+        const ring = this.root?.querySelector('.workflow-tutorial-ring');
+        if (!target || !ring) return;
+        const rect = target.getBoundingClientRect();
+        ring.style.left = `${Math.max(6, rect.left - 7)}px`;
+        ring.style.top = `${Math.max(6, rect.top - 7)}px`;
+      });
+    }, true);
   }
 
   cleanup() {
-    this.handlers.forEach(([target, type, fn, options]) => target.removeEventListener(type, fn, options));
+    [...this.handlers, ...this.persistentHandlers].forEach(([target, type, fn, options]) => target.removeEventListener(type, fn, options));
     this.handlers = [];
+    this.persistentHandlers = [];
+    this.targetObserver?.disconnect();
+    this.targetObserver = null;
     document.querySelectorAll('.workflow-tutorial-target').forEach((node) => node.classList.remove('workflow-tutorial-target'));
     document.querySelectorAll('.workflow-tutorial-host').forEach((node) => node.classList.remove('workflow-tutorial-host'));
     this.root?.remove();
@@ -25505,6 +25752,11 @@ class WorkflowTutorial {
   listen(target, type, fn, options) {
     target.addEventListener(type, fn, options);
     this.handlers.push([target, type, fn, options]);
+  }
+
+  listenPersistent(target, type, fn, options) {
+    target.addEventListener(type, fn, options);
+    this.persistentHandlers.push([target, type, fn, options]);
   }
 
   makeCardMovable() {
@@ -25535,17 +25787,6 @@ class WorkflowTutorial {
     };
     this.card.addEventListener('pointerup', stopDragging);
     this.card.addEventListener('pointercancel', stopDragging);
-    
-    // Add global click handler for exit button
-    this.card.addEventListener('click', (event) => {
-      if (event.target.classList.contains('tutorial-exit-btn') || event.target.closest('.tutorial-exit-btn')) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (confirm('Are you sure you want to exit the tutorial? You can restart it anytime from Settings.')) {
-          this.finish(true);
-        }
-      }
-    });
   }
 
   async finish(skipped = false) {
@@ -25561,16 +25802,25 @@ class WorkflowTutorial {
       for (const reel of reels) await db.deleteScheduledReel(reel.id);
       await db.deleteInsight(insight.id);
     }
+    // Saving the practice insight also copied it into the IdeaMate bank.
+    const tutorialInsightIds = new Set(tutorialInsights.map((insight) => insight.id));
+    if (tutorialInsightIds.size) {
+      const ideas = JSON.parse(localStorage.getItem('ideaBank_ideas') || '[]');
+      const kept = ideas.filter((idea) => !tutorialInsightIds.has(idea.externalId));
+      if (kept.length !== ideas.length) localStorage.setItem('ideaBank_ideas', JSON.stringify(kept));
+    }
     await db.saveProfile({ ...profile, tutorialSeen: true, tutorialSkipped: skipped, onboarded: true });
     this.completed = true;
     this.cleanup();
-    showToast(skipped ? 'Tutorial closed. You can replay it from Doctor Profile.' : 'You are ready to use Content Mate.', 'success');
+    // The page reloads below, so ask for the home-screen prompt on the next load.
+    queueInstallPrompt();
+    showToast(skipped ? 'Tutorial closed. You can replay it from Settings.' : 'You are ready to use Content Mate.', 'success');
     // Reload after cleanup so the workspace immediately reflects the scripts
     // removed from the tutorial session instead of showing stale cards.
     setTimeout(() => window.location.reload(), 150);
   }
 
-  show({ eyebrow = 'Your first workflow', title, body, target, additionalTargets = [], primary, onPrimary, back = true, diagram = '', centered = false, showBlackScreen = true }) {
+  show({ eyebrow = 'Your first workflow', title, body, target, additionalTargets = [], primary, onPrimary, secondary, onSecondary, back = true, diagram = '', centered = false, showBlackScreen = true, counter = true }) {
     this.handlers.forEach(([node, type, fn, options]) => node.removeEventListener(type, fn, options));
     this.handlers = [];
     document.querySelectorAll('.workflow-tutorial-target').forEach((node) => node.classList.remove('workflow-tutorial-target'));
@@ -25596,6 +25846,10 @@ class WorkflowTutorial {
         });
       });
       
+      // Views re-render (e.g. the review card after import), replacing the
+      // highlighted node. Re-apply the highlight to the replacement.
+      this.watchTargets(allTargets);
+
       // Scroll to first visible target
       if (mainTargetNode) {
         // Measure the target after its final device-specific layout, rather than
@@ -25604,6 +25858,7 @@ class WorkflowTutorial {
         requestAnimationFrame(() => this.positionTarget(mainTargetNode));
       }
     } else {
+      this.watchTargets([]);
       this.root.classList.remove('has-target');
       this.root.querySelector('.workflow-tutorial-ring')?.style.setProperty('display', 'none');
       // Set default position when no target
@@ -25645,23 +25900,26 @@ class WorkflowTutorial {
       <div class="workflow-tutorial-top workflow-tutorial-grab">
         <span>${eyebrow}</span>
         <button class="btn btn-ghost btn-sm tutorial-exit-btn" type="button">Exit tutorial</button>
-        <span>${Math.min(this.step + 1, 18)} / 18</span>
+        <span>${counter ? `${Math.min(this.step + 1, this.totalSteps)} / ${this.totalSteps}` : ''}</span>
       </div>
       <h2>${title}</h2><p>${body}</p>${diagram}
-      <div class="workflow-tutorial-actions">${back && this.step > 0 ? '<button class="btn btn-ghost btn-sm" data-tutorial-back>Back</button>' : '<span></span>'}<div>${primary ? `<button class="btn btn-primary btn-sm" data-tutorial-next>${primary}</button>` : showLookButton ? `<button class="btn btn-primary btn-sm tutorial-no-animation" data-tutorial-look disabled>Press blue highlighted button</button><button class="btn btn-ghost btn-sm tutorial-failsafe-next" data-tutorial-failsafe>Next</button>` : ''}</div></div>`;
-    
+      <div class="workflow-tutorial-actions">${back && this.step > 0 ? '<button class="btn btn-ghost btn-sm" data-tutorial-back>Back</button>' : '<span></span>'}<div>${secondary ? `<button class="btn btn-ghost btn-sm" data-tutorial-secondary>${secondary}</button>` : ''}${primary ? `<button class="btn btn-primary btn-sm" data-tutorial-next>${primary}</button>` : showLookButton ? `<button class="btn btn-primary btn-sm tutorial-no-animation" data-tutorial-look disabled>Press blue highlighted button</button><button class="btn btn-ghost btn-sm tutorial-failsafe-next" data-tutorial-failsafe>Next</button>` : ''}</div></div>`;
+
     // Attach event listeners using direct DOM references
     const exitBtn = this.card.querySelector('.tutorial-exit-btn');
     if (exitBtn) {
       const exitHandler = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (confirm('Are you sure you want to exit the tutorial? You can restart it anytime from Settings.')) {
+        if (confirm(this.exitMessage)) {
           this.finish(true);
         }
       };
       this.listen(exitBtn, 'click', exitHandler);
     }
+
+    const secondaryBtn = this.card.querySelector('[data-tutorial-secondary]');
+    if (secondaryBtn && onSecondary) this.listen(secondaryBtn, 'click', onSecondary);
     
     const backBtn = this.card.querySelector('[data-tutorial-back]');
     if (backBtn) {
@@ -25680,6 +25938,33 @@ class WorkflowTutorial {
       const failsafeHandler = () => { this.step++; this.next(); };
       this.listen(failsafeBtn, 'click', failsafeHandler);
     }
+  }
+
+  watchTargets(selectors) {
+    this.targetObserver?.disconnect();
+    this.targetObserver = null;
+    if (!selectors.length) return;
+    let queued = false;
+    const observer = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        // A later step may have replaced this observer before the frame ran.
+        if (!this.root || this.targetObserver !== observer) return;
+        let first = null;
+        selectors.forEach((selector) => document.querySelectorAll(selector).forEach((node) => {
+          if (!node.classList.contains('workflow-tutorial-target')) {
+            node.classList.add('workflow-tutorial-target');
+            node.closest('.flashcard')?.classList.add('workflow-tutorial-host');
+          }
+          if (!first && node.offsetParent !== null) first = node;
+        }));
+        if (first) this.positionTarget(first);
+      });
+    });
+    this.targetObserver = observer;
+    observer.observe(document.body, { childList: true, subtree: true });
   }
 
   positionTarget(node) {
@@ -25841,6 +26126,28 @@ class WorkflowTutorial {
     });
   }
 
+  /**
+   * Resolves with the element matching `selector` once it is a different node
+   * from `staleNode` (the review card re-renders after every decision, and the
+   * old card's buttons share the same ids). Resolves null on timeout.
+   */
+  waitForFresh(selector, staleNode, timeout = 8000) {
+    return new Promise((resolve) => {
+      const check = () => {
+        const found = document.querySelector(selector);
+        return found && found !== staleNode && found.isConnected ? found : null;
+      };
+      const existing = check();
+      if (existing) { resolve(existing); return; }
+      const observer = new MutationObserver(() => {
+        const found = check();
+        if (found) { observer.disconnect(); clearTimeout(timer); resolve(found); }
+      });
+      const timer = setTimeout(() => { observer.disconnect(); resolve(null); }, timeout);
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+  }
+
   waitForClick(selector, advance, nextStateSelector = null) {
     const handler = (event) => {
       if (!event.target.closest(selector)) return;
@@ -25863,7 +26170,8 @@ class WorkflowTutorial {
       onPrimary: () => this.next(),
       back: false,
       centered: true,
-      showBlackScreen: true
+      showBlackScreen: true,
+      counter: false
     });
   }
 
@@ -25927,8 +26235,10 @@ class WorkflowTutorial {
         this.show({ 
           title: 'Start with the thought, not the script', 
           body: 'Write the core idea in your own words. You do not need a polished script - that is what the next steps are for.', 
-          target: '#insight-title', 
-          primary: 'Use practice example', 
+          target: '#insight-title',
+          primary: 'Use practice example',
+          // Going back would wait for the Record Idea button behind this open form.
+          back: false,
           onPrimary: () => { 
             const input = document.getElementById('insight-title'); 
             input.value = FATIGUE_TITLE; 
@@ -25969,6 +26279,7 @@ class WorkflowTutorial {
           title: 'Four moves from idea to script options', 
           body: 'Copy the brief, paste it into ChatGPT or Claude, copy the response, then bring it back here. That is the whole handoff.', 
           target: '#btn-copy-prompt-hero',
+          back: false,
           diagram: `<div class="ai-workflow-compact">
             <div class="ai-compact-step">Copy</div>
             <div class="ai-compact-arrow">→</div>
@@ -25998,29 +26309,30 @@ class WorkflowTutorial {
         });
         this.waitForClick('#btn-proceed-to-import', () => { this.step++; this.next(); }, '#ai-pasted-text');
         break;
-      case 12:
-        this.show({ 
-          title: 'This is your practice run', 
-          body: 'Use the example response or paste your own AI response here. Either way, once this box has content, the tutorial will take you to the next step.', 
-          target: '#ai-pasted-text', 
-          primary: 'Use practice response', 
-          onPrimary: () => { 
-            const input = document.getElementById('ai-pasted-text'); 
-            input.value = JSON.stringify(FATIGUE_RESPONSE, null, 2); 
-            input.dispatchEvent(new Event('input', { bubbles: true })); 
+      case 12: {
+        const input = document.getElementById('ai-pasted-text');
+        let advanced = false;
+        const advanceFromPaste = () => {
+          if (advanced || !input?.value.trim()) return;
+          advanced = true;
+          this.step++;
+          this.next();
+        };
+        this.show({
+          title: 'This is your practice run',
+          body: 'Use the example response or paste your own AI response here. Either way, once this box has content, the tutorial will take you to the next step.',
+          target: '#ai-pasted-text',
+          primary: 'Use practice response',
+          back: false,
+          onPrimary: () => {
+            if (!input) { this.step++; this.next(); return; }
+            input.value = JSON.stringify(FATIGUE_RESPONSE, null, 2);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
             advanceFromPaste();
           },
           showBlackScreen: false
         });
-        {
-          const input = document.getElementById('ai-pasted-text');
-          let advanced = false;
-          const advanceFromPaste = () => {
-            if (advanced || !input?.value.trim()) return;
-            advanced = true;
-            this.step++;
-            this.next();
-          };
+        if (input) {
           // Clipboard paste normally emits input, but change/paste cover
           // browsers and paste methods that do not reliably emit both.
           const detectPastedResponse = () => setTimeout(advanceFromPaste, 0);
@@ -26030,45 +26342,19 @@ class WorkflowTutorial {
           if (input.value.trim()) detectPastedResponse();
         }
         break;
+      }
       case 13:
-        this.show({ 
-          title: 'One response in. A menu of scripts out.', 
-          body: 'Tap here and Content Mate separates the response into distinct formats you can compare, review, and choose from.', 
+        this.show({
+          title: 'One response in. A menu of scripts out.',
+          body: 'Tap here and Content Mate separates the response into distinct formats you can compare, review, and choose from.',
           target: '#btn-submit-import',
+          back: false,
           showBlackScreen: false
         });
-        this.waitForClick('#btn-submit-import', () => { this.step++; this.next(); }, '#btn-card-accept');
+        this.waitForClick('#btn-submit-import', () => { this.step++; this.next(); }, '#btn-card-accept-trial');
         break;
       case 14:
-        // Wait for accept button, then show tutorial
-        this.waitForElement('#btn-card-accept').then(() => {
-          this.show({ 
-            title: 'Pick the angle worth testing', 
-            body: 'Each card is a different way to tell the same story. Press <span class="tutorial-action-word tutorial-action-accept">Accept</span> on this one to keep it for your trial reel.',
-            showBlackScreen: false
-          });
-          this.waitForClick('#btn-card-accept', () => {
-            // Wait for next card's reject button
-            this.waitForElement('#btn-card-reject').then(() => {
-              this.show({ 
-                title: 'Not every angle deserves a slot', 
-                body: 'Your time is valuable. Press <span class="tutorial-action-word tutorial-action-reject">Reject</span> on this card to remove a version that does not fit your voice or audience.',
-                showBlackScreen: false
-              });
-              this.waitForClick('#btn-card-reject', () => {
-                // Wait for last card's later button
-                this.waitForElement('#btn-card-later').then(() => {
-                  this.show({ 
-                    title: 'Keep a maybe for later', 
-                    body: 'Good ideas do not have to be decided today. Press <span class="tutorial-action-word tutorial-action-later">Later</span> to save this version without putting it into the test yet.',
-                    showBlackScreen: false
-                  });
-                  this.waitForClick('#btn-card-later', () => { this.step = 15; this.next(); });
-                });
-              }, '#btn-card-later');
-            });
-          }, '#btn-card-reject');
-        });
+        this.showReviewDecisions();
         break;
       case 15:
         this.show({ 
@@ -26076,6 +26362,7 @@ class WorkflowTutorial {
           body: 'Accepted scripts become trial reels on your calendar. After three days, add the performance data and we will find the winner.', 
           target: '#nav-d-schedule',
           additionalTargets: ['#bnav-schedule'],
+          back: false,
           showBlackScreen: false
         });
         this.waitForClick('#nav-d-schedule', async () => { await this.app.navigateTo('schedule'); this.step++; this.next(); });
@@ -26087,6 +26374,7 @@ class WorkflowTutorial {
           body: 'Your trial reels live here. After posting, return in three days, enter the results, and use the evidence to guide your next post.', 
           target: '#nav-d-dashboard',
           additionalTargets: ['#bnav-dashboard'],
+          back: false,
           showBlackScreen: false
         });
         this.waitForClick('#nav-d-dashboard', () => this.showDashboardAndNotes());
@@ -26097,6 +26385,7 @@ class WorkflowTutorial {
           title: 'Busy? Save the thought now. Shape it later.', 
           body: 'Tap here for a quick note when you are between patients or on the move. Find it in Notes later and turn it into scripts when you have time.', 
           target: '#header-btn-note',
+          back: false,
           showBlackScreen: false
         });
         this.waitForClick('#header-btn-note', async () => { 
@@ -26130,10 +26419,184 @@ class WorkflowTutorial {
     this.show({ 
       title: 'Your content control center', 
       body: 'Everything that needs your attention is gathered here. Check in, follow the next step, and keep your momentum without feeling overwhelmed.', 
-      primary: 'Got it', 
+      primary: 'Got it',
       onPrimary: () => { this.step = 17; this.next(); },
+      back: false,
       showBlackScreen: false
     });
+  }
+
+  /**
+   * Step 14: accept → reject → later on consecutive review cards. Each card
+   * re-renders with the same button ids, so every sub-step waits for the new
+   * card before highlighting it. If the response had fewer cards than the
+   * walkthrough needs, it moves on instead of waiting forever.
+   */
+  async showReviewDecisions() {
+    const step = this.step;
+    const stillHere = () => this.root && this.step === step;
+    const moveOn = () => { if (!stillHere()) return; this.step = 15; this.next(); };
+    const acceptSelector = '#btn-card-accept-trial, #btn-card-accept-main';
+
+    const accept = await this.waitForElement('#btn-card-accept-trial');
+    if (!stillHere()) return;
+    if (!accept) { moveOn(); return; }
+    this.show({
+      title: 'Pick the angle worth testing',
+      body: 'Each card is a different way to tell the same story. Press <span class="tutorial-action-word tutorial-action-accept">Accept as Trial</span> to test this one as a trial reel.',
+      target: '#btn-card-accept-trial',
+      back: false,
+      showBlackScreen: false
+    });
+
+    this.waitForClick(acceptSelector, async () => {
+      const staleReject = document.getElementById('btn-card-reject');
+      const reject = await this.waitForFresh('#btn-card-reject', staleReject);
+      if (!stillHere()) return;
+      if (!reject) { moveOn(); return; }
+      this.show({
+        title: 'Not every angle deserves a slot',
+        body: 'Your time is valuable. Press <span class="tutorial-action-word tutorial-action-reject">Reject</span> on this card to remove a version that does not fit your voice or audience.',
+        target: '#btn-card-reject',
+        back: false,
+        showBlackScreen: false
+      });
+
+      this.waitForClick('#btn-card-reject', async () => {
+        const staleLater = document.getElementById('btn-card-later');
+        const later = await this.waitForFresh('#btn-card-later', staleLater);
+        if (!stillHere()) return;
+        if (!later) { moveOn(); return; }
+        this.show({
+          title: 'Keep a maybe for later',
+          body: 'Good ideas do not have to be decided today. Press <span class="tutorial-action-word tutorial-action-later">Later</span> to save this version without putting it into the test yet.',
+          target: '#btn-card-later',
+          back: false,
+          showBlackScreen: false
+        });
+        this.waitForClick('#btn-card-later', moveOn);
+      });
+    });
+  }
+}
+
+/**
+ * IdeaMate walkthrough: same spotlight card as the Content Mate tutorial,
+ * pointing at the real IdeaMate controls. It never changes the idea bank.
+ */
+class IdeaMateTutorial extends WorkflowTutorial {
+  constructor(app) {
+    super(app);
+    this.totalSteps = 7;
+    this.exitMessage = 'Exit the IdeaMate tour? You can replay it anytime with the "Take the tour" button in IdeaMate.';
+  }
+
+  async start() {
+    if (this.app.currentView !== 'ideamate') await this.app.navigateTo('ideamate');
+    await this.waitForElement('#btn-ideamate-random');
+    this.mount();
+    this.next();
+  }
+
+  async finish(skipped = false, { openContentMateTour = false } = {}) {
+    localStorage.setItem('ideamate_tutorial_seen', '1');
+    this.completed = true;
+    this.cleanup();
+    if (openContentMateTour) {
+      window.dispatchEvent(new Event('contentmate-replay-tutorial'));
+      return;
+    }
+    showToast(skipped ? 'Tour closed. Replay it anytime from IdeaMate.' : 'IdeaMate is ready when inspiration is not.', 'success');
+  }
+
+  next() {
+    const eyebrow = 'IdeaMate tour';
+    switch (this.step) {
+      case 0:
+        this.show({
+          eyebrow,
+          title: 'Hi, I\'m IdeaMate.',
+          body: 'Never stare at a blank screen again. I keep a bank of content ideas for your specialty, plus every idea you record, so you always know what to make next.',
+          diagram: `<div class="tutorial-awakening" aria-hidden="true"><span class="tutorial-awakening-core">💡</span></div>`,
+          primary: 'Show me around',
+          onPrimary: () => { this.card.classList.remove('tutorial-centered'); this.step++; this.next(); },
+          back: false,
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      case 1:
+        this.show({
+          eyebrow,
+          title: 'Your whole idea bank, at a glance',
+          body: '<strong>Fresh</strong> ideas are waiting, <strong>Saved</strong> ones you have bookmarked, and <strong>Used</strong> ones you already turned into scripts - so the same idea does not keep coming back.',
+          target: '.ideamate-stats',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 2:
+        this.show({
+          eyebrow,
+          title: 'Every idea, with its trail',
+          body: 'Each row shows the idea, its status, and how many times you used it. Use <strong>Save</strong> to bookmark one, <strong>Edit</strong> to reword it, or <strong>Use</strong> to start working on it.',
+          target: '#ideamate-table',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 3:
+        this.show({
+          eyebrow,
+          title: 'Stuck? Let me pick one for you.',
+          body: 'Tap <strong>Give me an idea</strong> and I will pull a random fresh idea from your bank. Try it now.',
+          target: '#btn-ideamate-random',
+          showBlackScreen: false
+        });
+        this.waitForClick('#btn-ideamate-random', () => {
+          // With no fresh ideas the app shows a toast instead of a card; skip ahead.
+          const card = document.getElementById('ideamate-discovery');
+          this.step = card && card.style.display !== 'none' ? 4 : 5;
+          this.next();
+        });
+        break;
+      case 4:
+        this.show({
+          eyebrow,
+          title: 'Decide in one tap',
+          body: '<strong>I will use this</strong> marks it used and opens Content Mate with the idea filled in. <strong>Other idea</strong> shuffles again, and <strong>Trash</strong> removes ideas that are not for you. No need to decide now.',
+          target: '#ideamate-discovery',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 5:
+        this.show({
+          eyebrow,
+          title: 'Your own ideas live here too',
+          body: 'Heard a great patient question? Tap <strong>Record an idea</strong> to save it. <strong>Show my ideas</strong> filters to only the ones you recorded.',
+          target: '#btn-ideamate-new',
+          additionalTargets: ['#btn-ideamate-mine'],
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 6:
+        this.show({
+          eyebrow,
+          title: 'From idea to script',
+          body: 'When an idea clicks, choose <strong>I will use this</strong>. Content Mate takes it from there: add your clinical points, generate scripts, and test them as trial reels. Want to see how?',
+          primary: 'Show me Content Mate',
+          onPrimary: () => this.finish(false, { openContentMateTour: true }),
+          secondary: 'Start exploring',
+          onSecondary: () => this.finish(false),
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      default:
+        this.finish(false);
+    }
   }
 }
 
@@ -26142,6 +26605,7 @@ class WorkflowTutorial {
  * Content OS for Doctors — Main Application Coordinator & Router
  * Orchestrates local-first database, mobile bottom-nav, modal sheets, and views.
  */
+
 
 
 
@@ -26176,6 +26640,7 @@ class ContentOSApp {
     this.headerViewTitle = document.getElementById('header-view-title');
     this.headerDate = document.getElementById('header-today-date');
     this.tutorial = new WorkflowTutorial(this);
+    this.ideaMateTutorial = new IdeaMateTutorial(this);
   }
 
   async init() {
@@ -26205,6 +26670,8 @@ class ContentOSApp {
     // 3. Setup Navigation & Routing
     this.setupNavigation();
     window.addEventListener('contentmate-replay-tutorial', () => this.tutorial.start());
+    window.addEventListener('ideamate-start-tutorial', () => this.ideaMateTutorial.start());
+    window.addEventListener('contentmate-show-install-prompt', () => showInstallPrompt({ force: true }));
     window.addEventListener('doctor-os-system-date-change', () => {
       if (this.headerDate) this.headerDate.textContent = formatDate(getSystemDate());
       this.updateBadges();
@@ -26225,6 +26692,9 @@ class ContentOSApp {
 
     if (!updatedProfile.onboarded) {
       await this.startOnboarding();
+    } else {
+      // Queued by the tutorial just before it reloaded the page.
+      showQueuedInstallPrompt();
     }
 
     // 7. Update Badge Counts
@@ -26264,7 +26734,7 @@ class ContentOSApp {
       syncBtn.classList.add('syncing');
       try {
         const res = await WebDAVClient.syncNow();
-        showToast(res.message || 'Synced with cloud.', 'success');
+        showToast(res.message || 'Synced with cloud.', res.action === 'skipped' ? 'info' : 'success');
         this.navigateTo(this.currentView);
         this.updateBadges();
       } catch (err) {
@@ -26699,6 +27169,7 @@ class ContentOSApp {
       const profile = await db.getProfile();
       await db.saveProfile({ ...profile, tutorialSeen: true, tutorialSkipped: true });
       showToast('You can start the tutorial anytime from Settings.', 'success');
+      showInstallPrompt();
     });
   }
 

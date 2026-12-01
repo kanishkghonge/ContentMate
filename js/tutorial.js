@@ -2,6 +2,7 @@
 
 import { db } from './db.js';
 import { showToast } from './utils.js';
+import { queueInstallPrompt } from './installPrompt.js';
 
 const FATIGUE_TITLE = 'Many people complain of fatigue but keep ignoring it. When should you actually see a doctor for fatigue?';
 const FATIGUE_DETAILS = "Not every fatigue needs a doctor, but persistent or unexplained fatigue can sometimes point to problems like anemia, thyroid disease, poor sleep, or nutritional deficiencies. Explain when fatigue becomes concerning, what warning signs people should look out for, and when they should get evaluated. Mention simple things they can notice themselves, like pallor, while making it clear that self-checks don't replace a medical evaluation.";
@@ -21,6 +22,11 @@ export class WorkflowTutorial {
     this.step = 0;
     this.completed = false;
     this.handlers = [];
+    // Overlay-wide listeners (resize/scroll) that survive step changes.
+    this.persistentHandlers = [];
+    // Steps 0–18 in next(); the wake-up screen before them is not counted.
+    this.totalSteps = 19;
+    this.exitMessage = 'Are you sure you want to exit the tutorial? You can restart it anytime from Settings.';
   }
 
   async start() {
@@ -30,6 +36,13 @@ export class WorkflowTutorial {
     const [initialScripts, initialInsights] = await Promise.all([db.getScripts(), db.getInsights()]);
     this.tutorialInitialScriptIds = new Set(initialScripts.map((script) => script.id));
     this.tutorialInitialInsightIds = new Set(initialInsights.map((insight) => insight.id));
+    this.mount();
+    this.showWakeup();
+  }
+
+  /** Builds the overlay (shade, highlight ring, movable card). */
+  mount() {
+    document.querySelector('.workflow-tutorial')?.remove();
     this.cleanup();
     this.step = 0;
     this.completed = false;
@@ -48,14 +61,34 @@ export class WorkflowTutorial {
         this.positionCardAwayFromTarget(rect);
       }
     };
-    this.listen(window, 'resize', this.resizeHandler);
-    
-    this.showWakeup();
+    this.listenPersistent(window, 'resize', this.resizeHandler);
+    this.trackScroll();
+  }
+
+  /** Keeps the ring on the highlighted control when the page or a panel scrolls. */
+  trackScroll() {
+    let queued = false;
+    this.listenPersistent(document, 'scroll', () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        const target = [...document.querySelectorAll('.workflow-tutorial-target')].find((node) => node.offsetParent !== null);
+        const ring = this.root?.querySelector('.workflow-tutorial-ring');
+        if (!target || !ring) return;
+        const rect = target.getBoundingClientRect();
+        ring.style.left = `${Math.max(6, rect.left - 7)}px`;
+        ring.style.top = `${Math.max(6, rect.top - 7)}px`;
+      });
+    }, true);
   }
 
   cleanup() {
-    this.handlers.forEach(([target, type, fn, options]) => target.removeEventListener(type, fn, options));
+    [...this.handlers, ...this.persistentHandlers].forEach(([target, type, fn, options]) => target.removeEventListener(type, fn, options));
     this.handlers = [];
+    this.persistentHandlers = [];
+    this.targetObserver?.disconnect();
+    this.targetObserver = null;
     document.querySelectorAll('.workflow-tutorial-target').forEach((node) => node.classList.remove('workflow-tutorial-target'));
     document.querySelectorAll('.workflow-tutorial-host').forEach((node) => node.classList.remove('workflow-tutorial-host'));
     this.root?.remove();
@@ -65,6 +98,11 @@ export class WorkflowTutorial {
   listen(target, type, fn, options) {
     target.addEventListener(type, fn, options);
     this.handlers.push([target, type, fn, options]);
+  }
+
+  listenPersistent(target, type, fn, options) {
+    target.addEventListener(type, fn, options);
+    this.persistentHandlers.push([target, type, fn, options]);
   }
 
   makeCardMovable() {
@@ -95,17 +133,6 @@ export class WorkflowTutorial {
     };
     this.card.addEventListener('pointerup', stopDragging);
     this.card.addEventListener('pointercancel', stopDragging);
-    
-    // Add global click handler for exit button
-    this.card.addEventListener('click', (event) => {
-      if (event.target.classList.contains('tutorial-exit-btn') || event.target.closest('.tutorial-exit-btn')) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (confirm('Are you sure you want to exit the tutorial? You can restart it anytime from Settings.')) {
-          this.finish(true);
-        }
-      }
-    });
   }
 
   async finish(skipped = false) {
@@ -121,16 +148,25 @@ export class WorkflowTutorial {
       for (const reel of reels) await db.deleteScheduledReel(reel.id);
       await db.deleteInsight(insight.id);
     }
+    // Saving the practice insight also copied it into the IdeaMate bank.
+    const tutorialInsightIds = new Set(tutorialInsights.map((insight) => insight.id));
+    if (tutorialInsightIds.size) {
+      const ideas = JSON.parse(localStorage.getItem('ideaBank_ideas') || '[]');
+      const kept = ideas.filter((idea) => !tutorialInsightIds.has(idea.externalId));
+      if (kept.length !== ideas.length) localStorage.setItem('ideaBank_ideas', JSON.stringify(kept));
+    }
     await db.saveProfile({ ...profile, tutorialSeen: true, tutorialSkipped: skipped, onboarded: true });
     this.completed = true;
     this.cleanup();
-    showToast(skipped ? 'Tutorial closed. You can replay it from Doctor Profile.' : 'You are ready to use Content Mate.', 'success');
+    // The page reloads below, so ask for the home-screen prompt on the next load.
+    queueInstallPrompt();
+    showToast(skipped ? 'Tutorial closed. You can replay it from Settings.' : 'You are ready to use Content Mate.', 'success');
     // Reload after cleanup so the workspace immediately reflects the scripts
     // removed from the tutorial session instead of showing stale cards.
     setTimeout(() => window.location.reload(), 150);
   }
 
-  show({ eyebrow = 'Your first workflow', title, body, target, additionalTargets = [], primary, onPrimary, back = true, diagram = '', centered = false, showBlackScreen = true }) {
+  show({ eyebrow = 'Your first workflow', title, body, target, additionalTargets = [], primary, onPrimary, secondary, onSecondary, back = true, diagram = '', centered = false, showBlackScreen = true, counter = true }) {
     this.handlers.forEach(([node, type, fn, options]) => node.removeEventListener(type, fn, options));
     this.handlers = [];
     document.querySelectorAll('.workflow-tutorial-target').forEach((node) => node.classList.remove('workflow-tutorial-target'));
@@ -156,6 +192,10 @@ export class WorkflowTutorial {
         });
       });
       
+      // Views re-render (e.g. the review card after import), replacing the
+      // highlighted node. Re-apply the highlight to the replacement.
+      this.watchTargets(allTargets);
+
       // Scroll to first visible target
       if (mainTargetNode) {
         // Measure the target after its final device-specific layout, rather than
@@ -164,6 +204,7 @@ export class WorkflowTutorial {
         requestAnimationFrame(() => this.positionTarget(mainTargetNode));
       }
     } else {
+      this.watchTargets([]);
       this.root.classList.remove('has-target');
       this.root.querySelector('.workflow-tutorial-ring')?.style.setProperty('display', 'none');
       // Set default position when no target
@@ -205,23 +246,26 @@ export class WorkflowTutorial {
       <div class="workflow-tutorial-top workflow-tutorial-grab">
         <span>${eyebrow}</span>
         <button class="btn btn-ghost btn-sm tutorial-exit-btn" type="button">Exit tutorial</button>
-        <span>${Math.min(this.step + 1, 18)} / 18</span>
+        <span>${counter ? `${Math.min(this.step + 1, this.totalSteps)} / ${this.totalSteps}` : ''}</span>
       </div>
       <h2>${title}</h2><p>${body}</p>${diagram}
-      <div class="workflow-tutorial-actions">${back && this.step > 0 ? '<button class="btn btn-ghost btn-sm" data-tutorial-back>Back</button>' : '<span></span>'}<div>${primary ? `<button class="btn btn-primary btn-sm" data-tutorial-next>${primary}</button>` : showLookButton ? `<button class="btn btn-primary btn-sm tutorial-no-animation" data-tutorial-look disabled>Press blue highlighted button</button><button class="btn btn-ghost btn-sm tutorial-failsafe-next" data-tutorial-failsafe>Next</button>` : ''}</div></div>`;
-    
+      <div class="workflow-tutorial-actions">${back && this.step > 0 ? '<button class="btn btn-ghost btn-sm" data-tutorial-back>Back</button>' : '<span></span>'}<div>${secondary ? `<button class="btn btn-ghost btn-sm" data-tutorial-secondary>${secondary}</button>` : ''}${primary ? `<button class="btn btn-primary btn-sm" data-tutorial-next>${primary}</button>` : showLookButton ? `<button class="btn btn-primary btn-sm tutorial-no-animation" data-tutorial-look disabled>Press blue highlighted button</button><button class="btn btn-ghost btn-sm tutorial-failsafe-next" data-tutorial-failsafe>Next</button>` : ''}</div></div>`;
+
     // Attach event listeners using direct DOM references
     const exitBtn = this.card.querySelector('.tutorial-exit-btn');
     if (exitBtn) {
       const exitHandler = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (confirm('Are you sure you want to exit the tutorial? You can restart it anytime from Settings.')) {
+        if (confirm(this.exitMessage)) {
           this.finish(true);
         }
       };
       this.listen(exitBtn, 'click', exitHandler);
     }
+
+    const secondaryBtn = this.card.querySelector('[data-tutorial-secondary]');
+    if (secondaryBtn && onSecondary) this.listen(secondaryBtn, 'click', onSecondary);
     
     const backBtn = this.card.querySelector('[data-tutorial-back]');
     if (backBtn) {
@@ -240,6 +284,33 @@ export class WorkflowTutorial {
       const failsafeHandler = () => { this.step++; this.next(); };
       this.listen(failsafeBtn, 'click', failsafeHandler);
     }
+  }
+
+  watchTargets(selectors) {
+    this.targetObserver?.disconnect();
+    this.targetObserver = null;
+    if (!selectors.length) return;
+    let queued = false;
+    const observer = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        // A later step may have replaced this observer before the frame ran.
+        if (!this.root || this.targetObserver !== observer) return;
+        let first = null;
+        selectors.forEach((selector) => document.querySelectorAll(selector).forEach((node) => {
+          if (!node.classList.contains('workflow-tutorial-target')) {
+            node.classList.add('workflow-tutorial-target');
+            node.closest('.flashcard')?.classList.add('workflow-tutorial-host');
+          }
+          if (!first && node.offsetParent !== null) first = node;
+        }));
+        if (first) this.positionTarget(first);
+      });
+    });
+    this.targetObserver = observer;
+    observer.observe(document.body, { childList: true, subtree: true });
   }
 
   positionTarget(node) {
@@ -401,6 +472,28 @@ export class WorkflowTutorial {
     });
   }
 
+  /**
+   * Resolves with the element matching `selector` once it is a different node
+   * from `staleNode` (the review card re-renders after every decision, and the
+   * old card's buttons share the same ids). Resolves null on timeout.
+   */
+  waitForFresh(selector, staleNode, timeout = 8000) {
+    return new Promise((resolve) => {
+      const check = () => {
+        const found = document.querySelector(selector);
+        return found && found !== staleNode && found.isConnected ? found : null;
+      };
+      const existing = check();
+      if (existing) { resolve(existing); return; }
+      const observer = new MutationObserver(() => {
+        const found = check();
+        if (found) { observer.disconnect(); clearTimeout(timer); resolve(found); }
+      });
+      const timer = setTimeout(() => { observer.disconnect(); resolve(null); }, timeout);
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+  }
+
   waitForClick(selector, advance, nextStateSelector = null) {
     const handler = (event) => {
       if (!event.target.closest(selector)) return;
@@ -423,7 +516,8 @@ export class WorkflowTutorial {
       onPrimary: () => this.next(),
       back: false,
       centered: true,
-      showBlackScreen: true
+      showBlackScreen: true,
+      counter: false
     });
   }
 
@@ -487,8 +581,10 @@ export class WorkflowTutorial {
         this.show({ 
           title: 'Start with the thought, not the script', 
           body: 'Write the core idea in your own words. You do not need a polished script - that is what the next steps are for.', 
-          target: '#insight-title', 
-          primary: 'Use practice example', 
+          target: '#insight-title',
+          primary: 'Use practice example',
+          // Going back would wait for the Record Idea button behind this open form.
+          back: false,
           onPrimary: () => { 
             const input = document.getElementById('insight-title'); 
             input.value = FATIGUE_TITLE; 
@@ -529,6 +625,7 @@ export class WorkflowTutorial {
           title: 'Four moves from idea to script options', 
           body: 'Copy the brief, paste it into ChatGPT or Claude, copy the response, then bring it back here. That is the whole handoff.', 
           target: '#btn-copy-prompt-hero',
+          back: false,
           diagram: `<div class="ai-workflow-compact">
             <div class="ai-compact-step">Copy</div>
             <div class="ai-compact-arrow">→</div>
@@ -558,29 +655,30 @@ export class WorkflowTutorial {
         });
         this.waitForClick('#btn-proceed-to-import', () => { this.step++; this.next(); }, '#ai-pasted-text');
         break;
-      case 12:
-        this.show({ 
-          title: 'This is your practice run', 
-          body: 'Use the example response or paste your own AI response here. Either way, once this box has content, the tutorial will take you to the next step.', 
-          target: '#ai-pasted-text', 
-          primary: 'Use practice response', 
-          onPrimary: () => { 
-            const input = document.getElementById('ai-pasted-text'); 
-            input.value = JSON.stringify(FATIGUE_RESPONSE, null, 2); 
-            input.dispatchEvent(new Event('input', { bubbles: true })); 
+      case 12: {
+        const input = document.getElementById('ai-pasted-text');
+        let advanced = false;
+        const advanceFromPaste = () => {
+          if (advanced || !input?.value.trim()) return;
+          advanced = true;
+          this.step++;
+          this.next();
+        };
+        this.show({
+          title: 'This is your practice run',
+          body: 'Use the example response or paste your own AI response here. Either way, once this box has content, the tutorial will take you to the next step.',
+          target: '#ai-pasted-text',
+          primary: 'Use practice response',
+          back: false,
+          onPrimary: () => {
+            if (!input) { this.step++; this.next(); return; }
+            input.value = JSON.stringify(FATIGUE_RESPONSE, null, 2);
+            input.dispatchEvent(new Event('input', { bubbles: true }));
             advanceFromPaste();
           },
           showBlackScreen: false
         });
-        {
-          const input = document.getElementById('ai-pasted-text');
-          let advanced = false;
-          const advanceFromPaste = () => {
-            if (advanced || !input?.value.trim()) return;
-            advanced = true;
-            this.step++;
-            this.next();
-          };
+        if (input) {
           // Clipboard paste normally emits input, but change/paste cover
           // browsers and paste methods that do not reliably emit both.
           const detectPastedResponse = () => setTimeout(advanceFromPaste, 0);
@@ -590,45 +688,19 @@ export class WorkflowTutorial {
           if (input.value.trim()) detectPastedResponse();
         }
         break;
+      }
       case 13:
-        this.show({ 
-          title: 'One response in. A menu of scripts out.', 
-          body: 'Tap here and Content Mate separates the response into distinct formats you can compare, review, and choose from.', 
+        this.show({
+          title: 'One response in. A menu of scripts out.',
+          body: 'Tap here and Content Mate separates the response into distinct formats you can compare, review, and choose from.',
           target: '#btn-submit-import',
+          back: false,
           showBlackScreen: false
         });
-        this.waitForClick('#btn-submit-import', () => { this.step++; this.next(); }, '#btn-card-accept');
+        this.waitForClick('#btn-submit-import', () => { this.step++; this.next(); }, '#btn-card-accept-trial');
         break;
       case 14:
-        // Wait for accept button, then show tutorial
-        this.waitForElement('#btn-card-accept').then(() => {
-          this.show({ 
-            title: 'Pick the angle worth testing', 
-            body: 'Each card is a different way to tell the same story. Press <span class="tutorial-action-word tutorial-action-accept">Accept</span> on this one to keep it for your trial reel.',
-            showBlackScreen: false
-          });
-          this.waitForClick('#btn-card-accept', () => {
-            // Wait for next card's reject button
-            this.waitForElement('#btn-card-reject').then(() => {
-              this.show({ 
-                title: 'Not every angle deserves a slot', 
-                body: 'Your time is valuable. Press <span class="tutorial-action-word tutorial-action-reject">Reject</span> on this card to remove a version that does not fit your voice or audience.',
-                showBlackScreen: false
-              });
-              this.waitForClick('#btn-card-reject', () => {
-                // Wait for last card's later button
-                this.waitForElement('#btn-card-later').then(() => {
-                  this.show({ 
-                    title: 'Keep a maybe for later', 
-                    body: 'Good ideas do not have to be decided today. Press <span class="tutorial-action-word tutorial-action-later">Later</span> to save this version without putting it into the test yet.',
-                    showBlackScreen: false
-                  });
-                  this.waitForClick('#btn-card-later', () => { this.step = 15; this.next(); });
-                });
-              }, '#btn-card-later');
-            });
-          }, '#btn-card-reject');
-        });
+        this.showReviewDecisions();
         break;
       case 15:
         this.show({ 
@@ -636,6 +708,7 @@ export class WorkflowTutorial {
           body: 'Accepted scripts become trial reels on your calendar. After three days, add the performance data and we will find the winner.', 
           target: '#nav-d-schedule',
           additionalTargets: ['#bnav-schedule'],
+          back: false,
           showBlackScreen: false
         });
         this.waitForClick('#nav-d-schedule', async () => { await this.app.navigateTo('schedule'); this.step++; this.next(); });
@@ -647,6 +720,7 @@ export class WorkflowTutorial {
           body: 'Your trial reels live here. After posting, return in three days, enter the results, and use the evidence to guide your next post.', 
           target: '#nav-d-dashboard',
           additionalTargets: ['#bnav-dashboard'],
+          back: false,
           showBlackScreen: false
         });
         this.waitForClick('#nav-d-dashboard', () => this.showDashboardAndNotes());
@@ -657,6 +731,7 @@ export class WorkflowTutorial {
           title: 'Busy? Save the thought now. Shape it later.', 
           body: 'Tap here for a quick note when you are between patients or on the move. Find it in Notes later and turn it into scripts when you have time.', 
           target: '#header-btn-note',
+          back: false,
           showBlackScreen: false
         });
         this.waitForClick('#header-btn-note', async () => { 
@@ -690,9 +765,183 @@ export class WorkflowTutorial {
     this.show({ 
       title: 'Your content control center', 
       body: 'Everything that needs your attention is gathered here. Check in, follow the next step, and keep your momentum without feeling overwhelmed.', 
-      primary: 'Got it', 
+      primary: 'Got it',
       onPrimary: () => { this.step = 17; this.next(); },
+      back: false,
       showBlackScreen: false
     });
+  }
+
+  /**
+   * Step 14: accept → reject → later on consecutive review cards. Each card
+   * re-renders with the same button ids, so every sub-step waits for the new
+   * card before highlighting it. If the response had fewer cards than the
+   * walkthrough needs, it moves on instead of waiting forever.
+   */
+  async showReviewDecisions() {
+    const step = this.step;
+    const stillHere = () => this.root && this.step === step;
+    const moveOn = () => { if (!stillHere()) return; this.step = 15; this.next(); };
+    const acceptSelector = '#btn-card-accept-trial, #btn-card-accept-main';
+
+    const accept = await this.waitForElement('#btn-card-accept-trial');
+    if (!stillHere()) return;
+    if (!accept) { moveOn(); return; }
+    this.show({
+      title: 'Pick the angle worth testing',
+      body: 'Each card is a different way to tell the same story. Press <span class="tutorial-action-word tutorial-action-accept">Accept as Trial</span> to test this one as a trial reel.',
+      target: '#btn-card-accept-trial',
+      back: false,
+      showBlackScreen: false
+    });
+
+    this.waitForClick(acceptSelector, async () => {
+      const staleReject = document.getElementById('btn-card-reject');
+      const reject = await this.waitForFresh('#btn-card-reject', staleReject);
+      if (!stillHere()) return;
+      if (!reject) { moveOn(); return; }
+      this.show({
+        title: 'Not every angle deserves a slot',
+        body: 'Your time is valuable. Press <span class="tutorial-action-word tutorial-action-reject">Reject</span> on this card to remove a version that does not fit your voice or audience.',
+        target: '#btn-card-reject',
+        back: false,
+        showBlackScreen: false
+      });
+
+      this.waitForClick('#btn-card-reject', async () => {
+        const staleLater = document.getElementById('btn-card-later');
+        const later = await this.waitForFresh('#btn-card-later', staleLater);
+        if (!stillHere()) return;
+        if (!later) { moveOn(); return; }
+        this.show({
+          title: 'Keep a maybe for later',
+          body: 'Good ideas do not have to be decided today. Press <span class="tutorial-action-word tutorial-action-later">Later</span> to save this version without putting it into the test yet.',
+          target: '#btn-card-later',
+          back: false,
+          showBlackScreen: false
+        });
+        this.waitForClick('#btn-card-later', moveOn);
+      });
+    });
+  }
+}
+
+/**
+ * IdeaMate walkthrough: same spotlight card as the Content Mate tutorial,
+ * pointing at the real IdeaMate controls. It never changes the idea bank.
+ */
+export class IdeaMateTutorial extends WorkflowTutorial {
+  constructor(app) {
+    super(app);
+    this.totalSteps = 7;
+    this.exitMessage = 'Exit the IdeaMate tour? You can replay it anytime with the "Take the tour" button in IdeaMate.';
+  }
+
+  async start() {
+    if (this.app.currentView !== 'ideamate') await this.app.navigateTo('ideamate');
+    await this.waitForElement('#btn-ideamate-random');
+    this.mount();
+    this.next();
+  }
+
+  async finish(skipped = false, { openContentMateTour = false } = {}) {
+    localStorage.setItem('ideamate_tutorial_seen', '1');
+    this.completed = true;
+    this.cleanup();
+    if (openContentMateTour) {
+      window.dispatchEvent(new Event('contentmate-replay-tutorial'));
+      return;
+    }
+    showToast(skipped ? 'Tour closed. Replay it anytime from IdeaMate.' : 'IdeaMate is ready when inspiration is not.', 'success');
+  }
+
+  next() {
+    const eyebrow = 'IdeaMate tour';
+    switch (this.step) {
+      case 0:
+        this.show({
+          eyebrow,
+          title: 'Hi, I\'m IdeaMate.',
+          body: 'Never stare at a blank screen again. I keep a bank of content ideas for your specialty, plus every idea you record, so you always know what to make next.',
+          diagram: `<div class="tutorial-awakening" aria-hidden="true"><span class="tutorial-awakening-core">💡</span></div>`,
+          primary: 'Show me around',
+          onPrimary: () => { this.card.classList.remove('tutorial-centered'); this.step++; this.next(); },
+          back: false,
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      case 1:
+        this.show({
+          eyebrow,
+          title: 'Your whole idea bank, at a glance',
+          body: '<strong>Fresh</strong> ideas are waiting, <strong>Saved</strong> ones you have bookmarked, and <strong>Used</strong> ones you already turned into scripts - so the same idea does not keep coming back.',
+          target: '.ideamate-stats',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 2:
+        this.show({
+          eyebrow,
+          title: 'Every idea, with its trail',
+          body: 'Each row shows the idea, its status, and how many times you used it. Use <strong>Save</strong> to bookmark one, <strong>Edit</strong> to reword it, or <strong>Use</strong> to start working on it.',
+          target: '#ideamate-table',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 3:
+        this.show({
+          eyebrow,
+          title: 'Stuck? Let me pick one for you.',
+          body: 'Tap <strong>Give me an idea</strong> and I will pull a random fresh idea from your bank. Try it now.',
+          target: '#btn-ideamate-random',
+          showBlackScreen: false
+        });
+        this.waitForClick('#btn-ideamate-random', () => {
+          // With no fresh ideas the app shows a toast instead of a card; skip ahead.
+          const card = document.getElementById('ideamate-discovery');
+          this.step = card && card.style.display !== 'none' ? 4 : 5;
+          this.next();
+        });
+        break;
+      case 4:
+        this.show({
+          eyebrow,
+          title: 'Decide in one tap',
+          body: '<strong>I will use this</strong> marks it used and opens Content Mate with the idea filled in. <strong>Other idea</strong> shuffles again, and <strong>Trash</strong> removes ideas that are not for you. No need to decide now.',
+          target: '#ideamate-discovery',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 5:
+        this.show({
+          eyebrow,
+          title: 'Your own ideas live here too',
+          body: 'Heard a great patient question? Tap <strong>Record an idea</strong> to save it. <strong>Show my ideas</strong> filters to only the ones you recorded.',
+          target: '#btn-ideamate-new',
+          additionalTargets: ['#btn-ideamate-mine'],
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 6:
+        this.show({
+          eyebrow,
+          title: 'From idea to script',
+          body: 'When an idea clicks, choose <strong>I will use this</strong>. Content Mate takes it from there: add your clinical points, generate scripts, and test them as trial reels. Want to see how?',
+          primary: 'Show me Content Mate',
+          onPrimary: () => this.finish(false, { openContentMateTour: true }),
+          secondary: 'Start exploring',
+          onSecondary: () => this.finish(false),
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      default:
+        this.finish(false);
+    }
   }
 }

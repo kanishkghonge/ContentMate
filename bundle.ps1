@@ -5,6 +5,7 @@ $FILES_TO_BUNDLE = @(
   'js/webdav.js',
   'js/formats.js',
   'js/utils.js',
+  'js/installPrompt.js',
   'js/ideamate.js',
   'IdeaMate/default-data.js',
   'js/scheduler.js',
