@@ -1,0 +1,11 @@
+{
+  "EDIT_API_BASE": "https://contentmate.medcortico.com/api/edit",
+  "EDIT_WORKER_TOKEN": "paste-the-same-secret-you-set-in-cloudflare",
+  "EDIT_JOBS_DIR": "C:\Users\kanishk\Videos\ContentMate-jobs",
+  "EDIT_POLL_SECONDS": 20,
+  "EDIT_MAX_BUDGET_USD": 8,
+  "EDIT_TIMEOUT_MINUTES": 75,
+  "EDIT_CLAUDE_MODEL": "",
+  "EDIT_KEEP_JOB_DAYS": 14,
+  "EDIT_ALLOW_PERSONAL_LOGIN": false
+}

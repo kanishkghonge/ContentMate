@@ -7,6 +7,7 @@
 import { db } from '../db.js';
 import { getFormatById } from '../formats.js';
 import { recalculateFutureSchedule } from '../scheduler.js';
+import { isEditServiceEnabled } from '../editService.js';
 import { formatDate, formatFullDate, formatDateForInput, showToast, escapeHtml, getSystemDate } from '../utils.js';
 
 export const ScheduleView = {
@@ -169,7 +170,7 @@ export const ScheduleView = {
       cell.addEventListener('click', async (e) => {
         const dateStr = e.currentTarget.dataset.date;
         const reelsOnDate = reelsByDate[dateStr] || [];
-        this.openDayDetailModal(dateStr, reelsOnDate, navigateTo, openModal, enableFilming, enableTrialReels);
+        this.openDayDetailModal(dateStr, reelsOnDate, navigateTo, openModal, enableFilming, enableTrialReels, isEditServiceEnabled(profile));
       });
     });
 
@@ -215,7 +216,7 @@ export const ScheduleView = {
     });
   },
 
-  openDayDetailModal(dateStr, reels, navigateTo, openModal, enableFilming = false, enableTrialReels = true) {
+  openDayDetailModal(dateStr, reels, navigateTo, openModal, enableFilming = false, enableTrialReels = true, editOn = false) {
     const modalOverlay = document.getElementById('modal-overlay');
     const modalBody = document.getElementById('modal-body');
     const modalTitle = document.getElementById('modal-title');
@@ -336,6 +337,11 @@ export const ScheduleView = {
                       : ''
                   }
                   ${
+                    reel.edit_job && editOn
+                      ? `<button class="btn btn-secondary btn-sm btn-detail-edited" data-id="${reel.id}">${reel.edit_job.status === 'ready' ? '📲 Edited Reel' : '✂️ Editing…'}</button>`
+                      : ''
+                  }
+                  ${
                     !isPosted
                       ? `<button class="btn btn-primary btn-sm btn-detail-post" data-id="${reel.id}">Mark Posted</button>`
                       : enableTrialReels && reel.is_trial_reel ? `<button class="btn btn-secondary btn-sm btn-detail-feedback" data-id="${reel.id}">Log 3-Day Feedback</button>` : ''
@@ -352,6 +358,12 @@ export const ScheduleView = {
     modalOverlay.classList.remove('hidden');
 
     // Handle detail modal buttons
+    modalBody.querySelectorAll('.btn-detail-edited').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        const reel = await db.getScheduledReel(e.currentTarget.dataset.id);
+        if (reel) openModal('editedReel', { reel });
+      });
+    });
     modalBody.querySelectorAll('.btn-detail-film').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         const id = e.currentTarget.dataset.id;
@@ -360,6 +372,10 @@ export const ScheduleView = {
           reel.status = 'filmed';
           reel.is_filmed = true;
           await db.saveScheduledReel(reel);
+          if (editOn && !reel.edit_job) {
+            openModal('editRequest', { reel });
+            return;
+          }
           showToast('Marked as Filmed!', 'success');
           modalOverlay.classList.add('hidden');
           ScheduleView.render(document.getElementById('view-container'), navigateTo, openModal);

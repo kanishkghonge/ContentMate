@@ -4,6 +4,8 @@ $files = @(
   'js/utils.js',
   'js/scheduler.js',
   'js/sampleData.js',
+  'js/editService.js',
+  'js/components/editRequest.js',
   'js/components/dashboard.js',
   'js/components/notes.js',
   'js/prompt.js',

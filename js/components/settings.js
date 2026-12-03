@@ -3,9 +3,10 @@
 import { db } from '../db.js';
 import { recalculateFutureSchedule, mirrorFutureTrialReels } from '../scheduler.js';
 import { populateSampleDoctorWorkspace } from '../sampleData.js';
-import { showToast, escapeHtml, getTimeShiftDays, setTimeShiftDays, getDevToolsEnabled, setDevToolsEnabled } from '../utils.js';
+import { showToast, escapeHtml, getTimeShiftDays, setTimeShiftDays, getDevToolsEnabled, setDevToolsEnabled, getSystemDate, formatDateForInput, uuidv4 } from '../utils.js';
 import { getDefaultWritingInstructions } from '../prompt.js';
 import { getWebDavSettings } from '../webdav.js';
+import { getMockDelaySeconds, setMockDelaySeconds, finishAllEditsNow, clearAllEditJobs, generateTestClip, downloadFile, getEditJobsSummary, getServiceConfig, setServiceConfig, getAccountInfo } from '../editService.js';
 
 const DEV_ACCESS_KEYS = new Set(['kg-01', 'sm-01', 'tj-01', 'clinic-growth']);
 
@@ -14,7 +15,7 @@ function cardHead(icon, title, description) {
 }
 
 export const SettingsView = {
-  async render(container, navigateTo) {
+  async render(container, navigateTo, openModal) {
     const profile = await db.getProfile();
     const timeShift = getTimeShiftDays();
     const devToolsEnabled = getDevToolsEnabled();
@@ -23,6 +24,9 @@ export const SettingsView = {
     const webdavConfig = webdav;
     const isWebDavConfigured = Boolean(webdav.url && webdav.username && webdav.password);
     const webdavMeta = webdav;
+    const editSummary = devToolsEnabled ? await getEditJobsSummary() : null;
+    const mockDelay = getMockDelaySeconds();
+    const serviceConfig = getServiceConfig();
 
     container.innerHTML = `
       <div class="settings-shell">
@@ -156,6 +160,29 @@ export const SettingsView = {
             ${!devToolsEnabled ? `<form class="dev-access-panel hidden" id="dev-access-form"><label class="form-label" for="dev-access-key">Developer access key</label><input id="dev-access-key" type="password" class="form-input" autocomplete="off" autocapitalize="none" spellcheck="false"><div class="settings-card-actions"><button class="btn btn-primary btn-sm" type="submit">Unlock developer options</button></div></form>` : `<div class="dev-tools-panel"><h4>Developer tools are active</h4><p>These testing controls are available only for this browser session.</p><div class="settings-card-actions"><button class="btn btn-accent btn-sm" id="btn-test-time-travel">⏩ Add 3 days</button>${timeShift !== 0 ? '<button class="btn btn-secondary btn-sm" id="btn-reset-time-travel">Reset to today</button>' : ''}<button class="btn btn-secondary btn-sm" id="btn-load-demo-settings">Load Cardiology demo</button></div><p style="margin-top:10px; margin-bottom:0; color:${timeShift ? 'var(--accent-purple)' : 'var(--text-tertiary)'};">${timeShift ? `Time shift active: +${timeShift} days` : 'System date: actual today'}</p></div>`}
           </section>
 
+          ${devToolsEnabled ? `
+          <section class="card settings-card settings-card-wide" id="section-edit-service">
+            ${cardHead('✂️', 'Edit service <span class="action-card-badge badge-purple" style="margin-left:6px;">Beta · test mode</span>', 'After you mark a reel filmed, upload the raw takes and a style brief. The edited reel comes back as a post task with a Share to Instagram button.')}
+            <div class="settings-choice"><input type="checkbox" id="setting-enable-edit-service" ${profile.enableEditService ? 'checked' : ''}><div><label for="setting-enable-edit-service">Enable edit service</label><p>${profile.enableFilmingWorkflow ? 'Mark Filmed will ask for raw footage.' : '<strong>Needs the filming status workflow</strong> (Workflow card) — it is turned on with this.'}</p></div></div>
+            <div class="settings-form-grid" style="margin-top:14px;">
+              <div class="form-group"><label class="form-label" for="setting-edit-mode">Editor</label><select id="setting-edit-mode" class="form-select"><option value="mock" ${serviceConfig.mode === 'mock' ? 'selected' : ''}>Test mode (returns your clip unchanged)</option><option value="live" ${serviceConfig.mode === 'live' ? 'selected' : ''}>Live (edited by Claude on the editing PC)</option></select></div>
+              <div class="form-group"><label class="form-label" for="setting-edit-key">Edit service key</label><input type="password" id="setting-edit-key" class="form-input" autocomplete="off" spellcheck="false" placeholder="cmk_…" value="${escapeHtml(serviceConfig.key)}"></div>
+            </div>
+            <p class="settings-helper" id="edit-service-status">${serviceConfig.mode === 'live' ? (serviceConfig.key ? 'Checking credits…' : 'Live mode needs a key: create one with edit-worker/admin.mjs.') : 'Test mode: nothing leaves this device.'}</p>
+            <div class="settings-card-actions"><button class="btn btn-primary btn-sm" id="btn-save-edit-service">Save editor settings</button></div>
+            <div class="dev-tools-panel" style="margin-top:14px;">
+              <h4>Test controls (mock editor)</h4>
+              <p>No editing happens yet: after the delay, the &ldquo;edited&rdquo; reel is your first uploaded clip, unchanged. Videos stay on this device only.</p>
+              <div class="form-group" style="margin-top:10px; max-width:320px;"><label class="form-label" for="setting-edit-mock-delay">Mock edit time</label><select id="setting-edit-mock-delay" class="form-select">${[[0, 'Instant'], [15, '15 seconds'], [60, '1 minute'], [300, '5 minutes']].map(([v, l]) => `<option value="${v}" ${mockDelay === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+              <p style="margin:6px 0 0;">${editSummary.editing.length} editing · ${editSummary.ready.length} ready to post · ${editSummary.posted.length} posted</p>
+              <div class="settings-card-actions">
+                <button class="btn btn-accent btn-sm" id="btn-edit-test-today">▶ Run test on a new reel for today</button>
+                <button class="btn btn-secondary btn-sm" id="btn-edit-test-clip">Download a test clip</button>
+                <button class="btn btn-secondary btn-sm" id="btn-edit-finish-now" ${editSummary.editing.length ? '' : 'disabled'}>Finish all edits now</button>
+                <button class="btn btn-danger btn-sm" id="btn-edit-clear">Clear edit jobs & videos</button>
+              </div>
+            </div>
+          </section>` : ''}
           <section class="card settings-card settings-card-wide settings-danger">${cardHead('⚠️', 'Reset workspace', 'Permanently delete insights, notes, scripts, and scheduled reels from this browser.')}<div class="settings-card-actions"><button class="btn btn-danger" id="btn-reset-all-data">Delete all data & reset workspace</button></div></section>
         </div>
       </div>`;
@@ -227,7 +254,7 @@ export const SettingsView = {
       }
       WebDAVClient.saveConfig(config);
       showToast('WebDAV settings saved.', 'success');
-      this.render(container, navigateTo);
+      this.render(container, navigateTo, openModal);
     });
 
     document.getElementById('btn-test-webdav')?.addEventListener('click', async () => {
@@ -254,7 +281,7 @@ export const SettingsView = {
       try {
         const result = await WebDAVClient.syncNow();
         showToast(result.message || 'Sync completed successfully.', result.action === 'skipped' ? 'info' : 'success');
-        this.render(container, navigateTo);
+        this.render(container, navigateTo, openModal);
       } catch (err) {
         showToast(`Sync failed: ${err.message}`, 'error');
       } finally {
@@ -269,7 +296,7 @@ export const SettingsView = {
       try {
         const result = await WebDAVClient.pushToCloud();
         showToast(result.message, 'success');
-        this.render(container, navigateTo);
+        this.render(container, navigateTo, openModal);
       } catch (err) {
         showToast(`Push failed: ${err.message}`, 'error');
       } finally {
@@ -285,7 +312,7 @@ export const SettingsView = {
         const result = await WebDAVClient.pullFromCloud();
         if (result.found) {
           showToast(result.message, 'success');
-          this.render(container, navigateTo);
+          this.render(container, navigateTo, openModal);
         } else {
           showToast(result.message, 'info');
         }
@@ -300,24 +327,73 @@ export const SettingsView = {
       if (confirm('Disconnect WebDAV sync? Your local data will remain intact in this browser.')) {
         WebDAVClient.clearConfig();
         showToast('WebDAV disconnected. App is now local-first only.', 'info');
-        this.render(container, navigateTo);
+        this.render(container, navigateTo, openModal);
       }
     });
 
     document.getElementById('setting-dev-tools')?.addEventListener('change', (event) => {
       if (event.target.checked && !getDevToolsEnabled()) { event.target.checked = false; document.getElementById('dev-access-form')?.classList.remove('hidden'); document.getElementById('dev-access-key')?.focus(); }
-      else if (!event.target.checked) { setDevToolsEnabled(false); showToast('Developer options locked.', 'info'); this.render(container, navigateTo); }
+      else if (!event.target.checked) { setDevToolsEnabled(false); showToast('Developer options locked.', 'info'); this.render(container, navigateTo, openModal); }
     });
     document.getElementById('dev-access-form')?.addEventListener('submit', async (event) => {
       event.preventDefault(); const key = document.getElementById('dev-access-key').value.trim();
       if (!DEV_ACCESS_KEYS.has(key.toLowerCase())) { showToast('Incorrect access key.', 'error'); return; }
       setDevToolsEnabled(true);
       if (key.toLowerCase() === 'clinic-growth') { await populateSampleDoctorWorkspace(); showToast('Clinic growth insights loaded.', 'success'); navigateTo('dashboard'); return; }
-      showToast('Developer options unlocked for this session.', 'success'); this.render(container, navigateTo);
+      showToast('Developer options unlocked for this session.', 'success'); this.render(container, navigateTo, openModal);
     });
-    document.getElementById('btn-test-time-travel')?.addEventListener('click', () => { setTimeShiftDays(getTimeShiftDays() + 3); showToast('System date advanced by 3 days.', 'success'); this.render(container, navigateTo); });
-    document.getElementById('btn-reset-time-travel')?.addEventListener('click', () => { setTimeShiftDays(0); showToast('System date reset to today.', 'info'); this.render(container, navigateTo); });
+    document.getElementById('btn-test-time-travel')?.addEventListener('click', () => { setTimeShiftDays(getTimeShiftDays() + 3); showToast('System date advanced by 3 days.', 'success'); this.render(container, navigateTo, openModal); });
+    document.getElementById('btn-reset-time-travel')?.addEventListener('click', () => { setTimeShiftDays(0); showToast('System date reset to today.', 'info'); this.render(container, navigateTo, openModal); });
     document.getElementById('btn-load-demo-settings')?.addEventListener('click', async () => { await populateSampleDoctorWorkspace(); showToast('Cardiology demo workspace loaded.', 'success'); navigateTo('dashboard'); });
+
+    // Edit service (developer-gated beta)
+    document.getElementById('setting-enable-edit-service')?.addEventListener('change', async (event) => {
+      const enabled = event.target.checked;
+      await saveProfile(enabled ? { enableEditService: true, enableFilmingWorkflow: true } : { enableEditService: false }, enabled ? 'Edit service enabled (test mode).' : 'Edit service disabled.');
+      this.render(container, navigateTo, openModal);
+    });
+    document.getElementById('btn-save-edit-service')?.addEventListener('click', async () => {
+      const mode = document.getElementById('setting-edit-mode').value;
+      const key = document.getElementById('setting-edit-key').value.trim();
+      setServiceConfig({ mode, key });
+      if (mode === 'live' && key) {
+        try { const info = await getAccountInfo(); showToast(`Connected as ${info.name}: ${info.credits} credits.`, 'success'); }
+        catch (error) { showToast(`Saved, but the edit service said: ${error.message}`, 'error', 6000); }
+      } else showToast(mode === 'live' ? 'Add your edit service key to use live mode.' : 'Test mode saved.', 'info');
+      this.render(container, navigateTo, openModal);
+    });
+    if (devToolsEnabled && serviceConfig.mode === 'live' && serviceConfig.key) {
+      getAccountInfo()
+        .then((info) => { const el = document.getElementById('edit-service-status'); if (el) el.textContent = `Live · ${info.name} · ${info.credits} credits (1 credit = ₹100)`; })
+        .catch((error) => { const el = document.getElementById('edit-service-status'); if (el) el.textContent = `Live mode, but the edit service is unreachable: ${error.message}`; });
+    }
+    document.getElementById('setting-edit-mock-delay')?.addEventListener('change', (event) => { setMockDelaySeconds(Number(event.target.value)); showToast('Mock edit time saved.', 'success'); });
+    document.getElementById('btn-edit-test-today')?.addEventListener('click', async () => {
+      if (!profile.enableEditService || !profile.enableFilmingWorkflow) await saveProfile({ enableEditService: true, enableFilmingWorkflow: true });
+      const now = new Date().toISOString();
+      const reel = {
+        id: uuidv4(), script_id: null, insight_id: null, source: 'edit_service_test',
+        title: `Edit service test ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+        format: 'Custom Script', hook: 'This is a test hook for the edit service.', script: 'Test script body.', cta: 'Comment TEST for more.',
+        estimated_duration: '', scheduled_date: formatDateForInput(getSystemDate()), status: 'filmed', is_filmed: true,
+        is_locked: true, is_main_reel: false, created_at: now, updated_at: now
+      };
+      await db.saveScheduledReel(reel);
+      await navigateTo('dashboard');
+      openModal?.('editRequest', { reel });
+    });
+    document.getElementById('btn-edit-test-clip')?.addEventListener('click', async (event) => {
+      const btn = event.currentTarget; btn.disabled = true; btn.textContent = 'Recording…';
+      try { downloadFile(await generateTestClip()); } catch (error) { showToast(error.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = 'Download a test clip'; }
+    });
+    document.getElementById('btn-edit-finish-now')?.addEventListener('click', async () => { const count = await finishAllEditsNow(); showToast(`${count} edit${count === 1 ? '' : 's'} finished.`, 'success'); this.render(container, navigateTo, openModal); });
+    document.getElementById('btn-edit-clear')?.addEventListener('click', async () => {
+      if (!confirm('Remove every edit job and delete the stored videos from this device? Reels stay on the calendar.')) return;
+      const count = await clearAllEditJobs();
+      showToast(`Cleared ${count} edit job${count === 1 ? '' : 's'}.`, 'info');
+      this.render(container, navigateTo, openModal);
+    });
 
     document.getElementById('btn-export-json')?.addEventListener('click', async () => { const backup = await db.exportFullDatabase(); const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = `doctor-content-os-backup-${new Date().toISOString().slice(0, 10)}.json`; link.click(); URL.revokeObjectURL(url); showToast('Backup JSON downloaded.', 'success'); });
     document.getElementById('btn-import-json-trigger')?.addEventListener('click', () => document.getElementById('input-file-backup')?.click());

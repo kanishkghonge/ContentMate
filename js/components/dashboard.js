@@ -6,6 +6,7 @@
 import { db } from '../db.js';
 import { formatDate, formatRelativeDate, formatDateForInput, showToast, getSystemDate } from '../utils.js';
 import { rescheduleMissedPosts } from '../scheduler.js';
+import { isEditServiceEnabled, getEditJobsSummary } from '../editService.js';
 
 const greetingBank = {
   morning: [
@@ -50,6 +51,17 @@ function scriptViewerButton(reelId) {
   return `<button class="btn btn-sm btn-secondary btn-view-script" data-id="${reelId}">View Script</button>`;
 }
 
+// Edit service controls for one reel (empty when the service is off).
+function editControls(post, editOn) {
+  if (!editOn) return '';
+  const job = post.edit_job;
+  if (job?.status === 'ready') return `<button class="btn btn-sm btn-primary btn-open-edited" data-id="${post.id}">📲 Share to Instagram</button>`;
+  if (job?.status === 'failed') return `<button class="btn btn-sm btn-secondary btn-open-edited" data-id="${post.id}" style="color: var(--accent-red);">⚠ Edit failed</button>`;
+  if (job?.status === 'editing') return `<button class="btn btn-sm btn-ghost btn-open-edited" data-id="${post.id}" title="Being edited">✂️ Editing…</button>`;
+  if (post.is_filmed || post.status === 'filmed') return `<button class="btn btn-sm btn-secondary btn-send-footage" data-id="${post.id}">Send footage</button>`;
+  return '';
+}
+
 function helpButton(text) {
   return `<button class="btn btn-ghost btn-sm dash-help" data-help="${text}" aria-label="What is this?">?</button>`;
 }
@@ -61,6 +73,7 @@ export const DashboardView = {
     const todayStr = formatDateForInput(systemDate);
     const enableFilming = profile.enableFilmingWorkflow === true;
     const enableTrialReels = profile.enableTrialReelWorkflow !== false;
+    const editOn = isEditServiceEnabled(profile);
 
     // 1. Gather actionable items
     const allReels = await db.getScheduledReels();
@@ -93,6 +106,10 @@ export const DashboardView = {
     );
 
     const activeNotes = allNotes.filter((n) => !n.is_archived).slice(0, 2);
+
+    // E. Edit service: footage being edited, and edited reels waiting for their date.
+    const editSummary = editOn ? await getEditJobsSummary() : { editing: [], ready: [], failed: [] };
+    const upcomingEdited = editSummary.ready.filter((r) => r.scheduled_date > todayStr);
 
     let html = `
       <div class="action-deck">
@@ -132,18 +149,23 @@ export const DashboardView = {
                     <span>${post.estimated_duration}</span>
                   </div>
                 </div>
-                <div class="flex gap-2">
+                <div class="flex gap-2" style="flex-wrap: wrap; justify-content: flex-end;">
                   ${scriptViewerButton(post.id)}
                   ${
-                    enableFilming
+                    enableFilming && !(editOn && post.is_filmed)
                       ? `<button class="btn btn-sm btn-secondary btn-mark-filmed" data-id="${post.id}">
                           ${post.status === 'filmed' ? '✓ Filmed' : 'Mark Filmed'}
                         </button>`
                       : ''
                   }
-                  <button class="btn btn-sm btn-primary btn-mark-posted" data-id="${post.id}">
+                  ${editControls(post, editOn)}
+                  ${
+                    editOn && post.edit_job?.status === 'ready'
+                      ? ''
+                      : `<button class="btn btn-sm btn-primary btn-mark-posted" data-id="${post.id}">
                     Mark as Posted
-                  </button>
+                  </button>`
+                  }
                 </div>
               </div>
             `).join('')}
@@ -191,6 +213,7 @@ export const DashboardView = {
                 </div>
                 <div class="flex gap-2" style="flex-wrap: wrap; justify-content: flex-end;">
                   ${scriptViewerButton(post.id)}
+                  ${editControls(post, editOn)}
                   <input class="form-input missed-date-input" data-id="${post.id}" type="date" min="${todayStr}" value="${todayStr}" aria-label="New post date" style="width: 142px; padding: 6px 8px; font-size: 12px;" />
                   <button class="btn btn-sm btn-primary btn-reschedule-missed-date" data-id="${post.id}">Reschedule</button>
                   <button class="btn btn-sm btn-secondary btn-mark-missed-posted" data-id="${post.id}">Posted Already</button>
@@ -205,6 +228,37 @@ export const DashboardView = {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
               <span>Auto-Sprinkle All</span>
             </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // 4. Edit service — in progress and edited-but-not-yet-due reels
+    if (editSummary.editing.length > 0 || upcomingEdited.length > 0 || editSummary.failed.length > 0) {
+      html += `
+        <div class="action-card" style="border-left: 4px solid var(--accent-purple);">
+          <div class="action-card-header">
+            <span class="action-card-badge badge-purple">✂️ Editing</span>
+            <div class="flex items-center gap-2"><span style="font-size: 12px; color: var(--text-tertiary);">${editSummary.editing.length} in progress</span>${helpButton('Footage you sent for editing. When an edit is ready it waits here, then appears in Scheduled For Today on its posting date with a Share to Instagram button.')}</div>
+          </div>
+          <h3 class="action-card-title">Your Edited Reels</h3>
+          <p class="action-card-desc">Edits post on their scheduled date. You can preview or share early.</p>
+          <div class="today-item-list">
+            ${[...editSummary.failed, ...editSummary.editing, ...upcomingEdited].map((post) => `
+              <div class="today-item">
+                <div class="today-item-info">
+                  <div class="today-item-title">${post.is_main_reel ? '⭐ ' : ''}${post.title}</div>
+                  <div class="today-item-meta">
+                    <span>${post.edit_job.status === 'ready' ? '✨ Ready' : post.edit_job.status === 'failed' ? '⚠ Failed' : 'Editing'}</span>
+                    <span>•</span>
+                    <span>Posts ${formatDate(post.scheduled_date)}</span>
+                  </div>
+                </div>
+                <button class="btn btn-sm ${post.edit_job.status === 'ready' ? 'btn-secondary' : 'btn-ghost'} btn-open-edited" data-id="${post.id}">
+                  ${post.edit_job.status === 'ready' ? 'Preview' : 'Details'}
+                </button>
+              </div>
+            `).join('')}
           </div>
         </div>
       `;
@@ -390,9 +444,27 @@ export const DashboardView = {
           reel.status = 'filmed';
           reel.is_filmed = true;
           await db.saveScheduledReel(reel);
+          if (editOn && !reel.edit_job) {
+            openModal('editRequest', { reel });
+            return;
+          }
           showToast('Marked as Filmed!', 'success');
           DashboardView.render(container, navigateTo, openModal);
         }
+      });
+    });
+
+    // Edit service buttons
+    container.querySelectorAll('.btn-send-footage').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        const reel = await db.getScheduledReel(e.currentTarget.dataset.id);
+        if (reel) openModal('editRequest', { reel });
+      });
+    });
+    container.querySelectorAll('.btn-open-edited').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        const reel = await db.getScheduledReel(e.currentTarget.dataset.id);
+        if (reel) openModal('editedReel', { reel });
       });
     });
 

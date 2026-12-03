@@ -2633,3 +2633,34 @@ body {
   color: var(--text-secondary);
 }
 
+
+/* ---------- Edit service (beta) ---------- */
+.edit-request { display: flex; flex-direction: column; gap: 14px; }
+.edit-request-reel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; color: var(--text-primary); }
+.edit-request-meta { font-size: 12px; color: var(--text-tertiary); }
+.edit-step { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 14px; }
+.edit-step h4 { display: flex; align-items: center; gap: 8px; font-size: 14.5px; font-weight: 700; color: var(--text-primary); margin: 0 0 4px; }
+.edit-step-num { width: 22px; height: 22px; border-radius: 50%; background: var(--accent-purple); color: #fff; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; }
+.edit-dropzone { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 12px; margin: 10px 0 6px; border: 1.5px dashed var(--border-strong); border-radius: var(--radius-md); background: var(--bg-subtle); cursor: pointer; text-align: center; }
+.edit-dropzone:hover { border-color: var(--accent-purple); }
+.edit-dropzone-icon { font-size: 26px; }
+.edit-dropzone-text { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+.edit-file-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.edit-file-list li { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-primary); background: var(--bg-subtle); padding: 4px 4px 4px 10px; border-radius: var(--radius-sm); }
+.edit-file-list li span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.edit-file-size { font-size: 12px; color: var(--text-tertiary); }
+.edit-option-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; }
+.edit-option { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: var(--text-primary); padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); cursor: pointer; }
+.edit-option:has(input:checked) { border-color: var(--accent-purple); background: var(--accent-purple-subtle, var(--bg-subtle)); }
+.edit-option input { margin-top: 2px; accent-color: var(--accent-purple); }
+.edit-mock-note { font-size: 12px; color: var(--text-tertiary); margin: 0; }
+.edited-video { width: 100%; max-height: 60vh; border-radius: var(--radius-md); background: #000; }
+.edit-missing { padding: 28px 12px; text-align: center; font-size: 13px; color: var(--text-secondary); background: var(--bg-subtle); border-radius: var(--radius-md); }
+.edit-brief-summary summary { font-size: 13px; font-weight: 600; color: var(--text-secondary); cursor: pointer; }
+.edit-brief-summary ul { margin: 8px 0; padding-left: 18px; font-size: 13px; color: var(--text-primary); }
+.edited-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+.edit-credit-line { font-size: 13px; color: var(--text-primary); background: var(--accent-purple-subtle); border-radius: var(--radius-sm); padding: 10px 12px; }
+.edit-credit-line.edit-credit-short { background: var(--accent-red-subtle, #FFECEC); color: var(--accent-red); }
+.edit-error { font-size: 13px; color: var(--accent-red); background: var(--accent-red-subtle, #FFECEC); border-radius: var(--radius-sm); padding: 8px 10px; margin: 0; }
+.edit-revise summary { font-size: 13px; font-weight: 600; color: var(--accent-purple); cursor: pointer; margin-bottom: 8px; }
+.edit-consent { font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); }

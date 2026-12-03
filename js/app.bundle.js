@@ -15072,6 +15072,8 @@ const db = {
     }
     // Clear localStorage
     localStorage.clear();
+    // Edit service videos live in their own database.
+    try { indexedDB.deleteDatabase('ContentMate_EditMedia'); } catch { /* ignore */ }
 
     // A reset returns to first-run onboarding with a clean workspace.
     await this.saveProfile({
@@ -22354,11 +22356,903 @@ async function populateSampleDoctorWorkspace() {
   await recalculateFutureSchedule();
 }
 
+/* js/editService.js */
+/**
+ * Content Mate — Edit Service
+ *
+ * Raw footage → edited reel → post task → Share to Instagram.
+ *
+ * Two modes (Settings → Edit service, developer-gated for now):
+ *  - mock: no server. The "editor" waits a configurable delay and returns the
+ *          first uploaded clip unchanged, for testing the doctor-facing flow.
+ *  - live: clips upload to the edit API (functions/api/edit), the editing worker
+ *          (edit-worker/worker.mjs) edits them with Claude, and the app polls
+ *          until the reel is ready, then downloads it for sharing.
+ *
+ * Storage: video files live in their own IndexedDB database so they never
+ * enter JSON backups or WebDAV sync. Reels only carry `edit_job` metadata.
+ */
+
+
+
+
+const MEDIA_DB_NAME = 'ContentMate_EditMedia';
+const MEDIA_STORE = 'files';
+const MOCK_DELAY_KEY = 'contentmate_edit_mock_delay_seconds';
+const DEFAULT_MOCK_DELAY_SECONDS = 15;
+const SERVICE_CONFIG_KEY = 'contentmate_edit_service';
+const POLL_INTERVAL_MS = 30000;
+const UPLOAD_PART_BYTES = 20 * 1024 * 1024;
+
+// Fixed credit menu (1 credit = ₹100). Must match functions/api/edit/[[path]].js.
+const CREDIT_MENU = { length: { short: 5, standard: 7, long: 10 }, extras: { broll: 1 }, revision: 1 };
+const FREE_REVISIONS = 1;
+function creditsFor(brief = {}) {
+  const base = CREDIT_MENU.length[brief.length] ?? CREDIT_MENU.length.standard;
+  return base + (brief.extras || []).reduce((sum, x) => sum + (CREDIT_MENU.extras[x] || 0), 0);
+}
+
+const EDIT_STYLE_OPTIONS = {
+  length: [
+    ['short', 'Up to 30 seconds'],
+    ['standard', 'Up to 60 seconds'],
+    ['long', 'Up to 90 seconds']
+  ],
+  pace: [
+    ['punchy', 'Punchy — tight cuts, zooms on key lines'],
+    ['calm', 'Calm — fewer cuts, lets you breathe'],
+    ['story', 'Storytelling — slower open, builds to the point']
+  ],
+  captions: [
+    ['karaoke', 'Word-by-word highlighted captions'],
+    ['lines', 'Simple line captions'],
+    ['none', 'No captions']
+  ],
+  music: [
+    ['subtle', 'Subtle background music'],
+    ['upbeat', 'Upbeat music'],
+    ['none', 'No music']
+  ],
+  extras: [
+    ['broll', 'B-roll / images on medical terms'],
+    ['sfx', 'Sound effects on cuts'],
+    ['hook_title', 'Big hook title in first 2 seconds'],
+    ['clinic_logo', 'Clinic logo / name at the end']
+  ]
+};
+
+const DEFAULT_EDIT_BRIEF = {
+  length: 'standard',
+  pace: 'punchy',
+  captions: 'karaoke',
+  music: 'subtle',
+  extras: ['hook_title'],
+  notes: ''
+};
+
+/* ---------- Feature gating ---------- */
+
+function isEditServiceEnabled(profile) {
+  // The service hooks into "Mark Filmed", so it needs the filming workflow.
+  return profile?.enableEditService === true && profile?.enableFilmingWorkflow === true;
+}
+
+function getMockDelaySeconds() {
+  const value = Number(localStorage.getItem(MOCK_DELAY_KEY));
+  return Number.isFinite(value) && value >= 0 && localStorage.getItem(MOCK_DELAY_KEY) !== null ? value : DEFAULT_MOCK_DELAY_SECONDS;
+}
+
+function setMockDelaySeconds(seconds) {
+  localStorage.setItem(MOCK_DELAY_KEY, String(seconds));
+}
+
+/* ---------- Live service config ---------- */
+
+function getServiceConfig() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SERVICE_CONFIG_KEY) || '{}');
+    return { mode: saved.mode === 'live' ? 'live' : 'mock', key: saved.key || '', apiBase: saved.apiBase || '/api/edit' };
+  } catch {
+    return { mode: 'mock', key: '', apiBase: '/api/edit' };
+  }
+}
+
+function setServiceConfig(changes) {
+  localStorage.setItem(SERVICE_CONFIG_KEY, JSON.stringify({ ...getServiceConfig(), ...changes }));
+}
+
+function isLiveMode() {
+  const config = getServiceConfig();
+  return config.mode === 'live' && Boolean(config.key);
+}
+
+async function apiFetch(pathname, { method = 'GET', body, raw } = {}) {
+  const { key, apiBase } = getServiceConfig();
+  const response = await fetch(`${apiBase.replace(/\/$/, '')}${pathname}`, {
+    method,
+    headers: { 'X-Edit-Key': key, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined)
+  });
+  if (!response.ok) {
+    let message = `Edit service error (${response.status}).`;
+    try { message = (await response.json()).error || message; } catch { /* not JSON */ }
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+  return response;
+}
+
+/** { name, credits } for the configured key. Throws if the key is wrong or the server is down. */
+async function getAccountInfo() {
+  return (await apiFetch('/account')).json();
+}
+
+/* ---------- Media storage (separate IndexedDB) ---------- */
+
+let mediaDbPromise = null;
+
+function openMediaDb() {
+  if (!mediaDbPromise) {
+    mediaDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(MEDIA_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(MEDIA_STORE)) req.result.createObjectStore(MEDIA_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => { mediaDbPromise = null; reject(req.error); };
+    });
+  }
+  return mediaDbPromise;
+}
+
+async function mediaTx(mode, fn) {
+  const database = await openMediaDb();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(MEDIA_STORE, mode);
+    let result;
+    const req = fn(tx.objectStore(MEDIA_STORE));
+    if (req) req.onsuccess = () => { result = req.result; };
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Video storage was interrupted (the device may be out of space).'));
+  });
+}
+
+async function putMedia(key, file) {
+  // Store as a Blob plus its name/type so it can be rebuilt as a File for sharing.
+  return mediaTx('readwrite', (store) => store.put({ blob: file, name: file.name || `${key}.mp4`, type: file.type || 'video/mp4' }, key));
+}
+
+async function getMediaFile(key) {
+  if (!key) return null;
+  const record = await mediaTx('readonly', (store) => store.get(key));
+  if (!record) return null;
+  return new File([record.blob], record.name, { type: record.type });
+}
+
+async function deleteMedia(key) {
+  return mediaTx('readwrite', (store) => store.delete(key));
+}
+
+async function clearAllEditMedia() {
+  return mediaTx('readwrite', (store) => store.clear());
+}
+
+/* ---------- Jobs ---------- */
+
+function notifyEditUpdate(reel) {
+  window.dispatchEvent(new CustomEvent('contentmate-edit-updated', { detail: { reelId: reel.id, status: reel.edit_job?.status } }));
+}
+
+/**
+ * Save the raw clips and brief on the reel and start the (mock) edit.
+ * Returns the updated reel.
+ */
+async function submitEditJob(reelId, files, brief, onProgress = () => {}) {
+  const reel = await db.getScheduledReel(reelId);
+  if (!reel) throw new Error('This reel no longer exists.');
+  if (!files.length) throw new Error('Add at least one raw clip.');
+  if (isLiveMode()) return submitLiveJob(reel, files, brief, onProgress);
+
+  // Replace any earlier job for this reel.
+  if (reel.edit_job) await discardEditJob(reel, { save: false });
+
+  const jobId = `edit-${uuidv4()}`;
+  const rawKeys = [];
+  for (let index = 0; index < files.length; index++) {
+    const key = `${jobId}-raw-${index}`;
+    await putMedia(key, files[index]);
+    rawKeys.push(key);
+  }
+
+  const delay = getMockDelaySeconds();
+  const now = Date.now();
+  reel.edit_job = {
+    id: jobId,
+    mode: 'mock',
+    status: 'editing', // editing → ready
+    brief,
+    raw_media_keys: rawKeys,
+    raw_file_names: files.map((f) => f.name),
+    raw_total_bytes: files.reduce((sum, f) => sum + (f.size || 0), 0),
+    output_media_key: null,
+    submitted_at: new Date(now).toISOString(),
+    ready_at: new Date(now + delay * 1000).toISOString(),
+    completed_at: null,
+    shared_at: null
+  };
+  reel.updated_at = new Date().toISOString();
+  await db.saveScheduledReel(reel);
+  scheduleMockCompletion(reel);
+  notifyEditUpdate(reel);
+  return reel;
+}
+
+/* ---------- Live jobs ---------- */
+
+async function uploadFileInParts(jobId, index, file, onBytes) {
+  const base = `/jobs/${jobId}/upload/${index}`;
+  const { uploadId } = await (await apiFetch(`${base}/start`, { method: 'POST' })).json();
+  const parts = [];
+  for (let offset = 0, n = 1; offset < file.size; offset += UPLOAD_PART_BYTES, n++) {
+    const chunk = file.slice(offset, Math.min(offset + UPLOAD_PART_BYTES, file.size));
+    let attempt = 0;
+    for (;;) {
+      try {
+        parts.push(await (await apiFetch(`${base}/part?uploadId=${encodeURIComponent(uploadId)}&part=${n}`, { method: 'PUT', raw: chunk })).json());
+        break;
+      } catch (error) {
+        if (++attempt >= 3 || (error.status && error.status < 500)) throw error;
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
+      }
+    }
+    onBytes(chunk.size);
+  }
+  await apiFetch(`${base}/complete`, { method: 'POST', body: { uploadId, parts } });
+}
+
+async function submitLiveJob(reel, files, brief, onProgress) {
+  const profile = await db.getProfile();
+  const script = [reel.hook, reel.script, reel.cta].filter(Boolean).join('\n\n');
+  const created = await (await apiFetch('/jobs', {
+    method: 'POST',
+    body: {
+      reelId: reel.id,
+      title: reel.title || 'Untitled reel',
+      script,
+      brief: { ...brief, language: profile.language || '' },
+      consent: true, // the upload form will not submit without the consent tick
+      files: files.map((f) => ({ name: f.name, type: f.type, size: f.size }))
+    }
+  })).json();
+
+  const totalBytes = files.reduce((sum, f) => sum + f.size, 0) || 1;
+  let sentBytes = 0;
+  onProgress(0);
+  for (let index = 0; index < files.length; index++) {
+    await uploadFileInParts(created.id, index, files[index], (bytes) => { sentBytes += bytes; onProgress(sentBytes / totalBytes); });
+  }
+  await apiFetch(`/jobs/${created.id}/submit`, { method: 'POST' });
+
+  if (reel.edit_job) await discardEditJob(reel, { save: false });
+  reel.edit_job = {
+    id: `edit-${uuidv4()}`,
+    mode: 'live',
+    remote_id: created.id,
+    status: 'editing',
+    brief,
+    credits_used: created.credits_used,
+    revision: 0,
+    raw_media_keys: [],
+    raw_file_names: files.map((f) => f.name),
+    raw_total_bytes: totalBytes,
+    output_media_key: null,
+    submitted_at: new Date().toISOString(),
+    ready_at: null,
+    completed_at: null,
+    shared_at: null,
+    error: null
+  };
+  reel.updated_at = new Date().toISOString();
+  await db.saveScheduledReel(reel);
+  scheduleLivePoll(reel.id, 5000);
+  notifyEditUpdate(reel);
+  return reel;
+}
+
+/** Check one live job; download the edited reel when it is ready. */
+async function pollLiveJob(reelId) {
+  const reel = await db.getScheduledReel(reelId);
+  const job = reel?.edit_job;
+  if (!job || job.mode !== 'live' || job.status !== 'editing') return;
+  let remote;
+  try {
+    remote = await (await apiFetch(`/jobs/${job.remote_id}`)).json();
+  } catch (error) {
+    console.warn('Edit status check failed', error);
+    scheduleLivePoll(reelId);
+    return;
+  }
+
+  if (remote.status === 'ready' && remote.revision === job.revision && remote.error) {
+    // A revision failed; the server kept the previous edit.
+    job.status = 'ready';
+    job.error = `Your change request could not be applied: ${remote.error}`;
+  } else if (remote.status === 'ready' && remote.revision === job.revision) {
+    const blob = await (await apiFetch(`/jobs/${job.remote_id}/output`)).blob();
+    const key = `${job.id}-out-rev${remote.revision}`;
+    await putMedia(key, new File([blob], `${(reel.title || 'reel').replace(/[^\w\-]+/g, '_').slice(0, 60)}.mp4`, { type: 'video/mp4' }));
+    if (job.output_media_key && job.output_media_key !== key) await deleteMedia(job.output_media_key).catch(() => {});
+    job.output_media_key = key;
+    job.status = 'ready';
+    job.error = null;
+    job.completed_at = new Date().toISOString();
+  } else if (remote.status === 'failed' || remote.status === 'cancelled') {
+    job.status = 'failed';
+    job.error = remote.error || 'The edit could not be completed. Your credits were refunded.';
+  } else {
+    scheduleLivePoll(reelId);
+    return;
+  }
+  reel.updated_at = new Date().toISOString();
+  await db.saveScheduledReel(reel);
+  notifyEditUpdate(reel);
+}
+
+const pollTimers = new Map();
+function scheduleLivePoll(reelId, delay = POLL_INTERVAL_MS) {
+  clearTimeout(pollTimers.get(reelId));
+  pollTimers.set(reelId, setTimeout(() => {
+    pollTimers.delete(reelId);
+    pollLiveJob(reelId).catch((error) => { console.warn('Edit poll failed', error); scheduleLivePoll(reelId); });
+  }, delay));
+}
+
+/** Ask for changes to a finished live edit. The first revision is free. */
+async function requestRevision(reelId, notes) {
+  const reel = await db.getScheduledReel(reelId);
+  const job = reel?.edit_job;
+  if (!job || job.mode !== 'live' || job.status !== 'ready') throw new Error('This reel has no finished edit to change.');
+  const result = await (await apiFetch(`/jobs/${job.remote_id}/revise`, { method: 'POST', body: { notes } })).json();
+  job.revision = (job.revision || 0) + 1;
+  job.status = 'editing';
+  job.error = null;
+  job.revision_notes = notes;
+  job.credits_used = (job.credits_used || 0) + (result.credits_used || 0);
+  reel.updated_at = new Date().toISOString();
+  await db.saveScheduledReel(reel);
+  scheduleLivePoll(reel.id, 5000);
+  notifyEditUpdate(reel);
+  return result;
+}
+
+/** MOCK editor: the "edited" video is the first raw clip, untouched. */
+async function completeMockJob(reelId, jobId) {
+  const reel = await db.getScheduledReel(reelId);
+  if (!reel?.edit_job || reel.edit_job.id !== jobId || reel.edit_job.status !== 'editing') return null;
+  reel.edit_job.output_media_key = reel.edit_job.raw_media_keys[0];
+  reel.edit_job.status = 'ready';
+  reel.edit_job.completed_at = new Date().toISOString();
+  reel.updated_at = new Date().toISOString();
+  await db.saveScheduledReel(reel);
+  notifyEditUpdate(reel);
+  return reel;
+}
+
+const pendingTimers = new Map();
+
+function scheduleMockCompletion(reel) {
+  const job = reel.edit_job;
+  if (!job || job.status !== 'editing') return;
+  clearTimeout(pendingTimers.get(job.id));
+  const wait = Math.max(0, new Date(job.ready_at).getTime() - Date.now());
+  pendingTimers.set(job.id, setTimeout(() => {
+    pendingTimers.delete(job.id);
+    completeMockJob(reel.id, job.id).catch((error) => console.error('Mock edit failed', error));
+  }, wait));
+}
+
+/** Call on app start: finish overdue mock jobs and re-arm timers for the rest. */
+async function resumeEditJobs() {
+  const reels = await db.getScheduledReels();
+  for (const reel of reels) {
+    if (reel.edit_job?.status !== 'editing') continue;
+    if (reel.edit_job.mode === 'live') scheduleLivePoll(reel.id, 1000);
+    else scheduleMockCompletion(reel);
+  }
+}
+
+/** Dev tool: finish every in-progress edit right now. */
+async function finishAllEditsNow() {
+  const reels = (await db.getScheduledReels()).filter((r) => r.edit_job?.status === 'editing' && r.edit_job.mode !== 'live');
+  for (const reel of reels) {
+    clearTimeout(pendingTimers.get(reel.edit_job.id));
+    pendingTimers.delete(reel.edit_job.id);
+    await completeMockJob(reel.id, reel.edit_job.id);
+  }
+  return reels.length;
+}
+
+async function discardEditJob(reel, { save = true } = {}) {
+  const job = reel.edit_job;
+  if (!job) return;
+  clearTimeout(pendingTimers.get(job.id));
+  pendingTimers.delete(job.id);
+  clearTimeout(pollTimers.get(reel.id));
+  pollTimers.delete(reel.id);
+  if (job.mode === 'live' && job.status === 'editing') {
+    // Only refunded while still queued; once editing has started the server refuses.
+    await apiFetch(`/jobs/${job.remote_id}/cancel`, { method: 'POST' }).catch(() => {});
+  }
+  const keys = new Set([...(job.raw_media_keys || []), job.output_media_key].filter(Boolean));
+  for (const key of keys) await deleteMedia(key).catch(() => {});
+  delete reel.edit_job;
+  if (save) {
+    reel.updated_at = new Date().toISOString();
+    await db.saveScheduledReel(reel);
+    notifyEditUpdate(reel);
+  }
+}
+
+/** Dev tool: remove every edit job and stored video. */
+async function clearAllEditJobs() {
+  const reels = (await db.getScheduledReels()).filter((r) => r.edit_job);
+  for (const reel of reels) await discardEditJob(reel);
+  await clearAllEditMedia().catch(() => {});
+  return reels.length;
+}
+
+async function getEditJobsSummary() {
+  const reels = (await db.getScheduledReels()).filter((r) => r.edit_job && r.status !== 'archived');
+  return {
+    editing: reels.filter((r) => r.edit_job.status === 'editing'),
+    ready: reels.filter((r) => r.edit_job.status === 'ready' && r.status !== 'posted'),
+    failed: reels.filter((r) => r.edit_job.status === 'failed' && r.status !== 'posted'),
+    posted: reels.filter((r) => r.edit_job.status === 'ready' && r.status === 'posted')
+  };
+}
+
+/* ---------- Posting ---------- */
+
+function buildCaption(reel) {
+  return [reel.hook, reel.cta].filter(Boolean).join('\n\n').trim();
+}
+
+function canShareFile(file) {
+  try {
+    return Boolean(navigator.canShare && navigator.share && navigator.canShare({ files: [file] }));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hand the edited video to Instagram.
+ * - Phones (Web Share API with files): opens the share sheet → pick Instagram → Reels.
+ * - Desktop / unsupported: downloads the video, copies the caption, opens instagram.com.
+ * The caption is copied first in both cases because Instagram ignores shared text.
+ * Returns 'shared' | 'cancelled' | 'fallback'.
+ */
+async function shareToInstagram(reel, preloadedFile = null, captionOverride = null) {
+  // Pass a preloaded file from the click handler: Safari drops the user
+  // gesture (and blocks the share sheet) if we await IndexedDB first.
+  const file = preloadedFile || await getMediaFile(reel.edit_job?.output_media_key);
+  if (!file) throw new Error('The edited video is not stored on this device. Open it on the device it was uploaded from.');
+
+  const caption = captionOverride ?? buildCaption(reel);
+  if (caption) {
+    // Not awaited, so the share sheet opens inside the same tap.
+    navigator.clipboard?.writeText(caption).catch(() => {});
+  }
+
+  if (canShareFile(file)) {
+    try {
+      await navigator.share({ files: [file], title: reel.title || 'Reel', text: caption });
+      return 'shared';
+    } catch (error) {
+      if (error?.name === 'AbortError') return 'cancelled';
+      throw error;
+    }
+  }
+
+  downloadFile(file);
+  window.open('https://www.instagram.com/', '_blank', 'noopener');
+  return 'fallback';
+}
+
+function downloadFile(file) {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = file.name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function markEditedReelShared(reelId) {
+  const reel = await db.getScheduledReel(reelId);
+  if (!reel?.edit_job) return null;
+  reel.edit_job.shared_at = new Date().toISOString();
+  reel.status = 'posted';
+  reel.posted_date = formatDateForInput(new Date());
+  reel.updated_at = new Date().toISOString();
+  await db.saveScheduledReel(reel);
+  notifyEditUpdate(reel);
+  return reel;
+}
+
+/* ---------- Dev test helpers ---------- */
+
+/**
+ * Record a short 9:16 test clip in the browser (canvas + MediaRecorder) so the
+ * flow can be tested without real footage. Returns a File.
+ */
+async function generateTestClip(label = 'Raw footage test', seconds = 4) {
+  if (typeof MediaRecorder === 'undefined') throw new Error('This browser cannot record a test clip. Upload any short video instead.');
+  const canvas = document.createElement('canvas');
+  canvas.width = 540;
+  canvas.height = 960;
+  const ctx = canvas.getContext('2d');
+  const stream = canvas.captureStream(30);
+  const mimeType = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+  const chunks = [];
+  recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+
+  const start = performance.now();
+  let frame;
+  const draw = () => {
+    const t = (performance.now() - start) / 1000;
+    ctx.fillStyle = `hsl(${(t * 60) % 360}, 55%, 42%)`;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 44px system-ui, sans-serif';
+    ctx.fillText('Content Mate', 270, 380);
+    ctx.font = '30px system-ui, sans-serif';
+    ctx.fillText(label.slice(0, 30), 270, 440);
+    ctx.font = 'bold 120px system-ui, sans-serif';
+    ctx.fillText(`${Math.max(0, seconds - t).toFixed(1)}`, 270, 620);
+    frame = requestAnimationFrame(draw);
+  };
+  draw();
+
+  const done = new Promise((resolve) => { recorder.onstop = resolve; });
+  recorder.start(250);
+  await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  recorder.stop();
+  await done;
+  cancelAnimationFrame(frame);
+  stream.getTracks().forEach((track) => track.stop());
+
+  const type = recorder.mimeType || mimeType || 'video/webm';
+  const ext = type.includes('mp4') ? 'mp4' : 'webm';
+  return new File(chunks, `test-raw-footage-${Date.now()}.${ext}`, { type: type.split(';')[0] });
+}
+
+/* js/components/editRequest.js */
+/**
+ * Content Mate — Edit Service modals
+ *  - EditRequestModal: after "Mark Filmed", upload raw footage + style brief.
+ *  - EditedReelModal: preview the edited reel, Share to Instagram, mark posted.
+ */
+
+
+
+
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  return mb < 1 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${mb.toFixed(mb < 10 ? 1 : 0)} MB`;
+}
+
+function radioGroup(name, options, selected) {
+  return options.map(([value, label]) => `
+    <label class="edit-option">
+      <input type="radio" name="${name}" value="${value}" ${value === selected ? 'checked' : ''}>
+      <span>${escapeHtml(label)}</span>
+    </label>`).join('');
+}
+
+const EditRequestModal = {
+  async render(container, options, closeModal, refresh) {
+    const reel = options.reel ? await db.getScheduledReel(options.reel.id) : null;
+    if (!reel) { container.innerHTML = '<p>This reel could not be found.</p>'; return; }
+
+    const profile = await db.getProfile();
+    const brief = { ...DEFAULT_EDIT_BRIEF, ...(profile.editStyleDefaults || {}) };
+    const isDev = getDevToolsEnabled();
+    const live = isLiveMode();
+    let files = [];
+    let balance = null;
+    // Pre-pick the length tier from the script's estimated duration when there is one.
+    const seconds = parseInt(String(reel.estimated_duration || '').match(/\d+/g)?.pop() || '', 10);
+    if (seconds) brief.length = seconds <= 30 ? 'short' : seconds <= 60 ? 'standard' : 'long';
+
+    container.innerHTML = `
+      <form id="edit-request-form" class="edit-request">
+        <div class="edit-request-reel">
+          <span class="action-card-badge badge-blue">✓ Filmed</span>
+          <strong>${escapeHtml(reel.title || 'Untitled reel')}</strong>
+          <span class="edit-request-meta">Posting ${formatDate(reel.scheduled_date)}</span>
+        </div>
+
+        <section class="edit-step">
+          <h4><span class="edit-step-num">1</span> Upload raw footage</h4>
+          <p class="settings-helper">Add every take straight from your phone — retakes and mistakes are fine, the editor picks the best ones.</p>
+          <label class="edit-dropzone" for="edit-raw-files">
+            <input type="file" id="edit-raw-files" accept="video/*" multiple class="hidden">
+            <span class="edit-dropzone-icon" aria-hidden="true">🎞️</span>
+            <span class="edit-dropzone-text">Tap to choose video clips</span>
+          </label>
+          ${isDev ? '<button type="button" class="btn btn-ghost btn-sm" id="edit-dev-test-clip">⌘ Dev: add a generated 4-second test clip</button>' : ''}
+          <ul class="edit-file-list" id="edit-file-list"></ul>
+        </section>
+
+        <section class="edit-step">
+          <h4><span class="edit-step-num">2</span> How should it feel?</h4>
+          <p class="form-label">Length of the finished reel</p>
+          <div class="edit-option-grid">${radioGroup('edit-length', EDIT_STYLE_OPTIONS.length, brief.length)}</div>
+          <p class="form-label" style="margin-top:12px;">Pace</p>
+          <div class="edit-option-grid">${radioGroup('edit-pace', EDIT_STYLE_OPTIONS.pace, brief.pace)}</div>
+          <p class="form-label" style="margin-top:12px;">Captions</p>
+          <div class="edit-option-grid">${radioGroup('edit-captions', EDIT_STYLE_OPTIONS.captions, brief.captions)}</div>
+          <p class="form-label" style="margin-top:12px;">Music</p>
+          <div class="edit-option-grid">${radioGroup('edit-music', EDIT_STYLE_OPTIONS.music, brief.music)}</div>
+          <p class="form-label" style="margin-top:12px;">Extras</p>
+          <div class="edit-option-grid">
+            ${EDIT_STYLE_OPTIONS.extras.map(([value, label]) => `
+              <label class="edit-option"><input type="checkbox" name="edit-extras" value="${value}" ${brief.extras?.includes(value) ? 'checked' : ''}><span>${escapeHtml(label)}</span></label>`).join('')}
+          </div>
+          <label class="form-label" for="edit-notes" style="margin-top:12px;">Anything specific? <span class="form-sublabel">optional</span></label>
+          <textarea id="edit-notes" class="form-textarea" rows="3" placeholder="e.g. Use take 2 for the hook, cut the part where I cough, show an X-ray at 'fracture'">${escapeHtml(options.notes || '')}</textarea>
+          <label class="edit-option" style="margin-top:10px;"><input type="checkbox" id="edit-save-default" ${profile.editStyleDefaults ? '' : 'checked'}><span>Remember this style for my next reels</span></label>
+        </section>
+
+        <label class="edit-option edit-consent"><input type="checkbox" id="edit-consent"><span>Anyone else on camera (patients, staff) has agreed to appear in a public reel. I understand my footage is edited with AI (Anthropic's Claude), stored on Cloudflare, and deleted 30 days after upload.</span></label>
+
+        ${live
+          ? '<div class="edit-credit-line" id="edit-credit-line">Checking your credits…</div>'
+          : `<p class="edit-mock-note">🧪 Test mode: the edit finishes in ${getMockDelaySeconds()}s and returns your first clip unchanged.</p>`}
+
+        <div class="flex justify-between items-center" style="gap:8px;">
+          <button type="button" class="btn btn-ghost btn-sm" id="edit-skip">I'll edit it myself</button>
+          <button type="submit" class="btn btn-primary" id="edit-submit" disabled>Send for editing</button>
+        </div>
+      </form>`;
+
+    const fileList = container.querySelector('#edit-file-list');
+    const submitBtn = container.querySelector('#edit-submit');
+    const currentBrief = () => {
+      const chosen = (name) => container.querySelector(`input[name="${name}"]:checked`)?.value;
+      return {
+        length: chosen('edit-length'),
+        pace: chosen('edit-pace'),
+        captions: chosen('edit-captions'),
+        music: chosen('edit-music'),
+        extras: Array.from(container.querySelectorAll('input[name="edit-extras"]:checked')).map((el) => el.value),
+        notes: container.querySelector('#edit-notes').value.trim()
+      };
+    };
+    const cost = () => creditsFor(currentBrief());
+    const notEnough = () => live && balance !== null && cost() > balance;
+    const consented = () => container.querySelector('#edit-consent')?.checked === true;
+    const canSend = () => files.length > 0 && !notEnough() && consented();
+    const renderCredits = () => {
+      const line = container.querySelector('#edit-credit-line');
+      if (!line || balance === null) return;
+      line.innerHTML = notEnough()
+        ? `This edit uses <strong>${cost()} credits</strong> but you have ${balance}. Top up to send it.`
+        : `This edit uses <strong>${cost()} credits</strong> · you have ${balance}. First change request is free.`;
+      line.classList.toggle('edit-credit-short', notEnough());
+      submitBtn.disabled = !canSend();
+    };
+    container.querySelectorAll('input[name="edit-length"], input[name="edit-extras"]').forEach((el) => el.addEventListener('change', renderCredits));
+    if (live) {
+      getAccountInfo()
+        .then((info) => { balance = info.credits; renderCredits(); })
+        .catch((error) => { const line = container.querySelector('#edit-credit-line'); if (line) { line.textContent = `Could not reach the edit service: ${error.message}`; line.classList.add('edit-credit-short'); } });
+    }
+    const renderFiles = () => {
+      fileList.innerHTML = files.map((file, index) => `
+        <li><span>🎬 ${escapeHtml(file.name)}</span><span class="edit-file-size">${formatBytes(file.size)}</span><button type="button" class="btn btn-ghost btn-sm edit-file-remove" data-index="${index}" aria-label="Remove ${escapeHtml(file.name)}">✕</button></li>`).join('');
+      submitBtn.disabled = !canSend();
+      submitBtn.textContent = files.length ? `Send ${files.length} clip${files.length === 1 ? '' : 's'} for editing` : 'Send for editing';
+      fileList.querySelectorAll('.edit-file-remove').forEach((btn) => btn.addEventListener('click', () => {
+        files.splice(Number(btn.dataset.index), 1);
+        renderFiles();
+      }));
+    };
+
+    container.querySelector('#edit-consent').addEventListener('change', () => { submitBtn.disabled = !canSend(); });
+    container.querySelector('#edit-raw-files').addEventListener('change', (event) => {
+      const picked = Array.from(event.target.files || []).filter((f) => f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(f.name));
+      if (picked.length < (event.target.files?.length || 0)) showToast('Only video files were added.', 'info');
+      files = files.concat(picked);
+      event.target.value = '';
+      renderFiles();
+    });
+
+    container.querySelector('#edit-dev-test-clip')?.addEventListener('click', async (event) => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Recording test clip…';
+      try {
+        files.push(await generateTestClip(reel.title || 'Raw footage test'));
+        renderFiles();
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⌘ Dev: add a generated 4-second test clip';
+      }
+    });
+
+    container.querySelector('#edit-skip').addEventListener('click', () => { closeModal(); refresh(); });
+
+    container.querySelector('#edit-request-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!canSend()) return;
+      const newBrief = currentBrief();
+      submitBtn.disabled = true;
+      submitBtn.textContent = live ? 'Uploading… 0%' : 'Saving footage…';
+      try {
+        await submitEditJob(reel.id, files, newBrief, (fraction) => { submitBtn.textContent = `Uploading… ${Math.round(fraction * 100)}%`; });
+        if (container.querySelector('#edit-save-default').checked) {
+          const { notes, ...styleOnly } = newBrief;
+          await db.saveProfile({ ...profile, editStyleDefaults: styleOnly });
+        }
+        showToast(live ? `Footage sent: ${creditsFor(newBrief)} credits used. You'll get a post task when it's ready.` : 'Footage sent for editing. You\'ll get a post task when it\'s ready.', 'success', 5000);
+        closeModal();
+        refresh();
+      } catch (error) {
+        showToast(error.message || 'Could not save the footage.', 'error');
+        submitBtn.disabled = false;
+        renderFiles();
+      }
+    });
+  }
+};
+
+const EditedReelModal = {
+  async render(container, options, closeModal, refresh) {
+    const reel = options.reel ? await db.getScheduledReel(options.reel.id) : null;
+    const job = reel?.edit_job;
+    if (!job) { container.innerHTML = '<p>No edit found for this reel.</p>'; return; }
+
+    if (job.status === 'failed') {
+      container.innerHTML = `
+        <div class="edit-request">
+          <p><strong>${escapeHtml(reel.title)}</strong> could not be edited.</p>
+          <p class="edit-error">${escapeHtml(job.error || 'The edit failed.')}</p>
+          <p class="settings-helper">${job.mode === 'live' ? 'Your credits were refunded.' : ''} You can send the footage again.</p>
+          <div class="flex justify-between" style="margin-top:12px;">
+            <button class="btn btn-secondary btn-sm" id="edited-close">Close</button>
+            <button class="btn btn-primary btn-sm" id="edited-resend">Send footage again</button>
+          </div>
+        </div>`;
+      container.querySelector('#edited-close').addEventListener('click', closeModal);
+      container.querySelector('#edited-resend').addEventListener('click', () => { closeModal(); options.openModal?.('editRequest', { reel }); });
+      return;
+    }
+
+    if (job.status === 'editing') {
+      container.innerHTML = `
+        <div class="edit-request">
+          <p><strong>${escapeHtml(reel.title)}</strong> ${job.revision ? 'is being re-edited with your changes' : 'is being edited'}.</p>
+          <p class="settings-helper">Sent ${new Date(job.submitted_at).toLocaleString()} · ${job.raw_file_names.length} clip${job.raw_file_names.length === 1 ? '' : 's'} (${formatBytes(job.raw_total_bytes)})</p>
+          <p class="settings-helper">${job.mode === 'live' ? 'Usually ready within a few hours. You\'ll get a post task when it\'s done.' : `Expected ready: ${new Date(job.ready_at).toLocaleTimeString()}`}</p>
+          <div class="flex justify-between" style="margin-top:12px;">
+            ${job.mode === 'live' && job.revision ? '<span></span>' : '<button class="btn btn-danger btn-sm" id="edited-cancel">Cancel edit</button>'}
+            <button class="btn btn-secondary btn-sm" id="edited-close">Close</button>
+          </div>
+        </div>`;
+      container.querySelector('#edited-close').addEventListener('click', closeModal);
+      container.querySelector('#edited-cancel')?.addEventListener('click', async () => {
+        if (!confirm(job.mode === 'live' ? 'Cancel this edit? Credits are refunded only if editing has not started yet.' : 'Cancel this edit and delete the uploaded footage from this device?')) return;
+        await discardEditJob(reel);
+        showToast('Edit cancelled.', 'info');
+        closeModal();
+        refresh();
+      });
+      return;
+    }
+
+    const file = await getMediaFile(job.output_media_key);
+    const caption = buildCaption(reel);
+    const isPosted = reel.status === 'posted';
+    const videoUrl = file ? URL.createObjectURL(file) : '';
+    const b = job.brief || {};
+    const label = (group, value) => (EDIT_STYLE_OPTIONS[group].find(([v]) => v === value) || [, value])[1];
+
+    container.innerHTML = `
+      <div class="edit-request">
+        ${file
+          ? `<video class="edited-video" src="${videoUrl}" controls playsinline preload="metadata"></video>`
+          : '<div class="edit-missing">The edited video is stored on the device it was uploaded from.</div>'}
+        <div class="edit-request-reel">
+          <span class="action-card-badge ${isPosted ? 'badge-green' : 'badge-purple'}">${isPosted ? '✓ Posted' : '✨ Edited'}</span>
+          <strong>${escapeHtml(reel.title)}</strong>
+          <span class="edit-request-meta">Scheduled ${formatDate(reel.scheduled_date)}</span>
+        </div>
+        <details class="edit-brief-summary">
+          <summary>Style brief used</summary>
+          <ul>
+            <li>${escapeHtml(label('pace', b.pace))}</li>
+            <li>${escapeHtml(label('captions', b.captions))}</li>
+            <li>${escapeHtml(label('music', b.music))}</li>
+            ${(b.extras || []).map((x) => `<li>${escapeHtml(label('extras', x))}</li>`).join('')}
+            ${b.notes ? `<li>Notes: ${escapeHtml(b.notes)}</li>` : ''}
+          </ul>
+          ${job.mode === 'live' ? '' : '<p class="edit-mock-note">🧪 Test mode: this is your first uploaded clip, unedited.</p>'}
+        </details>
+        ${job.error ? `<p class="edit-error">${escapeHtml(job.error)}</p>` : ''}
+        ${caption ? `<label class="form-label" for="edited-caption">Caption (copied when you share)</label><textarea id="edited-caption" class="form-textarea" rows="4">${escapeHtml(caption)}</textarea>` : ''}
+        ${job.mode === 'live' && !isPosted ? `
+          <details class="edit-revise" id="edited-revise-box">
+            <summary>Request changes ${(job.revision || 0) < FREE_REVISIONS ? '(free)' : `(${CREDIT_MENU.revision} credit)`}</summary>
+            ${Date.now() - new Date(job.submitted_at).getTime() > 28 * 86400000 ? '<p class="edit-error">Your raw footage is deleted 30 days after upload, so changes may no longer be possible.</p>' : ''}
+            <textarea id="edited-revise-notes" class="form-textarea" rows="3" placeholder="e.g. Captions bigger, cut the second sentence, keep my opening smile"></textarea>
+            <div class="flex justify-end" style="margin-top:8px;"><button class="btn btn-secondary btn-sm" id="edited-revise-send">Send changes</button></div>
+          </details>` : ''}
+        <div class="edited-actions">
+          ${file ? '<button class="btn btn-secondary btn-sm" id="edited-download">Download</button>' : ''}
+          ${!isPosted ? '<button class="btn btn-secondary btn-sm" id="edited-mark-posted">Mark as Posted</button>' : ''}
+          ${file ? '<button class="btn btn-primary" id="edited-share">📲 Share to Instagram</button>' : ''}
+        </div>
+      </div>`;
+
+    const cleanup = () => { if (videoUrl) URL.revokeObjectURL(videoUrl); };
+    const finishPosted = async () => {
+      await markEditedReelShared(reel.id);
+      showToast('Marked as posted.', 'success');
+      cleanup();
+      closeModal();
+      refresh();
+    };
+
+    container.querySelector('#edited-download')?.addEventListener('click', () => downloadFile(file));
+    container.querySelector('#edited-revise-send')?.addEventListener('click', async (event) => {
+      const notes = container.querySelector('#edited-revise-notes').value.trim();
+      if (!notes) { showToast('Say what should change.', 'error'); return; }
+      event.currentTarget.disabled = true;
+      try {
+        await requestRevision(reel.id, notes);
+        showToast('Changes sent. You\'ll get the new edit when it\'s ready.', 'success');
+        cleanup();
+        closeModal();
+        refresh();
+      } catch (error) {
+        showToast(error.message, 'error');
+        event.currentTarget.disabled = false;
+      }
+    });
+    container.querySelector('#edited-mark-posted')?.addEventListener('click', finishPosted);
+    container.querySelector('#edited-share')?.addEventListener('click', async () => {
+      // Keep any caption edits for this share.
+      const editedCaption = container.querySelector('#edited-caption')?.value ?? null;
+      try {
+        const result = await shareToInstagram(reel, file, editedCaption);
+        if (result === 'cancelled') return;
+        if (result === 'fallback') showToast('Video downloaded and caption copied. Upload it as a Reel on Instagram.', 'info', 6000);
+        if (!isPosted && confirm('Did the reel go live on Instagram? Select OK to mark it posted.')) await finishPosted();
+      } catch (error) {
+        showToast(error.message || 'Sharing failed.', 'error');
+      }
+    });
+  }
+};
+
 /* js/components/dashboard.js */
 /**
  * Content OS for Doctors — Home Dashboard (The Doctor's Daily Action Center)
  * Zero analytics clutter. Shows only what requires immediate action today.
  */
+
 
 
 
@@ -22407,6 +23301,17 @@ function scriptViewerButton(reelId) {
   return `<button class="btn btn-sm btn-secondary btn-view-script" data-id="${reelId}">View Script</button>`;
 }
 
+// Edit service controls for one reel (empty when the service is off).
+function editControls(post, editOn) {
+  if (!editOn) return '';
+  const job = post.edit_job;
+  if (job?.status === 'ready') return `<button class="btn btn-sm btn-primary btn-open-edited" data-id="${post.id}">📲 Share to Instagram</button>`;
+  if (job?.status === 'failed') return `<button class="btn btn-sm btn-secondary btn-open-edited" data-id="${post.id}" style="color: var(--accent-red);">⚠ Edit failed</button>`;
+  if (job?.status === 'editing') return `<button class="btn btn-sm btn-ghost btn-open-edited" data-id="${post.id}" title="Being edited">✂️ Editing…</button>`;
+  if (post.is_filmed || post.status === 'filmed') return `<button class="btn btn-sm btn-secondary btn-send-footage" data-id="${post.id}">Send footage</button>`;
+  return '';
+}
+
 function helpButton(text) {
   return `<button class="btn btn-ghost btn-sm dash-help" data-help="${text}" aria-label="What is this?">?</button>`;
 }
@@ -22418,6 +23323,7 @@ const DashboardView = {
     const todayStr = formatDateForInput(systemDate);
     const enableFilming = profile.enableFilmingWorkflow === true;
     const enableTrialReels = profile.enableTrialReelWorkflow !== false;
+    const editOn = isEditServiceEnabled(profile);
 
     // 1. Gather actionable items
     const allReels = await db.getScheduledReels();
@@ -22450,6 +23356,10 @@ const DashboardView = {
     );
 
     const activeNotes = allNotes.filter((n) => !n.is_archived).slice(0, 2);
+
+    // E. Edit service: footage being edited, and edited reels waiting for their date.
+    const editSummary = editOn ? await getEditJobsSummary() : { editing: [], ready: [], failed: [] };
+    const upcomingEdited = editSummary.ready.filter((r) => r.scheduled_date > todayStr);
 
     let html = `
       <div class="action-deck">
@@ -22489,18 +23399,23 @@ const DashboardView = {
                     <span>${post.estimated_duration}</span>
                   </div>
                 </div>
-                <div class="flex gap-2">
+                <div class="flex gap-2" style="flex-wrap: wrap; justify-content: flex-end;">
                   ${scriptViewerButton(post.id)}
                   ${
-                    enableFilming
+                    enableFilming && !(editOn && post.is_filmed)
                       ? `<button class="btn btn-sm btn-secondary btn-mark-filmed" data-id="${post.id}">
                           ${post.status === 'filmed' ? '✓ Filmed' : 'Mark Filmed'}
                         </button>`
                       : ''
                   }
-                  <button class="btn btn-sm btn-primary btn-mark-posted" data-id="${post.id}">
+                  ${editControls(post, editOn)}
+                  ${
+                    editOn && post.edit_job?.status === 'ready'
+                      ? ''
+                      : `<button class="btn btn-sm btn-primary btn-mark-posted" data-id="${post.id}">
                     Mark as Posted
-                  </button>
+                  </button>`
+                  }
                 </div>
               </div>
             `).join('')}
@@ -22548,6 +23463,7 @@ const DashboardView = {
                 </div>
                 <div class="flex gap-2" style="flex-wrap: wrap; justify-content: flex-end;">
                   ${scriptViewerButton(post.id)}
+                  ${editControls(post, editOn)}
                   <input class="form-input missed-date-input" data-id="${post.id}" type="date" min="${todayStr}" value="${todayStr}" aria-label="New post date" style="width: 142px; padding: 6px 8px; font-size: 12px;" />
                   <button class="btn btn-sm btn-primary btn-reschedule-missed-date" data-id="${post.id}">Reschedule</button>
                   <button class="btn btn-sm btn-secondary btn-mark-missed-posted" data-id="${post.id}">Posted Already</button>
@@ -22562,6 +23478,37 @@ const DashboardView = {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
               <span>Auto-Sprinkle All</span>
             </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // 4. Edit service — in progress and edited-but-not-yet-due reels
+    if (editSummary.editing.length > 0 || upcomingEdited.length > 0 || editSummary.failed.length > 0) {
+      html += `
+        <div class="action-card" style="border-left: 4px solid var(--accent-purple);">
+          <div class="action-card-header">
+            <span class="action-card-badge badge-purple">✂️ Editing</span>
+            <div class="flex items-center gap-2"><span style="font-size: 12px; color: var(--text-tertiary);">${editSummary.editing.length} in progress</span>${helpButton('Footage you sent for editing. When an edit is ready it waits here, then appears in Scheduled For Today on its posting date with a Share to Instagram button.')}</div>
+          </div>
+          <h3 class="action-card-title">Your Edited Reels</h3>
+          <p class="action-card-desc">Edits post on their scheduled date. You can preview or share early.</p>
+          <div class="today-item-list">
+            ${[...editSummary.failed, ...editSummary.editing, ...upcomingEdited].map((post) => `
+              <div class="today-item">
+                <div class="today-item-info">
+                  <div class="today-item-title">${post.is_main_reel ? '⭐ ' : ''}${post.title}</div>
+                  <div class="today-item-meta">
+                    <span>${post.edit_job.status === 'ready' ? '✨ Ready' : post.edit_job.status === 'failed' ? '⚠ Failed' : 'Editing'}</span>
+                    <span>•</span>
+                    <span>Posts ${formatDate(post.scheduled_date)}</span>
+                  </div>
+                </div>
+                <button class="btn btn-sm ${post.edit_job.status === 'ready' ? 'btn-secondary' : 'btn-ghost'} btn-open-edited" data-id="${post.id}">
+                  ${post.edit_job.status === 'ready' ? 'Preview' : 'Details'}
+                </button>
+              </div>
+            `).join('')}
           </div>
         </div>
       `;
@@ -22747,9 +23694,27 @@ const DashboardView = {
           reel.status = 'filmed';
           reel.is_filmed = true;
           await db.saveScheduledReel(reel);
+          if (editOn && !reel.edit_job) {
+            openModal('editRequest', { reel });
+            return;
+          }
           showToast('Marked as Filmed!', 'success');
           DashboardView.render(container, navigateTo, openModal);
         }
+      });
+    });
+
+    // Edit service buttons
+    container.querySelectorAll('.btn-send-footage').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        const reel = await db.getScheduledReel(e.currentTarget.dataset.id);
+        if (reel) openModal('editRequest', { reel });
+      });
+    });
+    container.querySelectorAll('.btn-open-edited').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        const reel = await db.getScheduledReel(e.currentTarget.dataset.id);
+        if (reel) openModal('editedReel', { reel });
       });
     });
 
@@ -24016,6 +24981,7 @@ const ScriptReviewView = {
 
 
 
+
 const ScheduleView = {
   currentMonthDate: getSystemDate(), // Active calendar month
 
@@ -24176,7 +25142,7 @@ const ScheduleView = {
       cell.addEventListener('click', async (e) => {
         const dateStr = e.currentTarget.dataset.date;
         const reelsOnDate = reelsByDate[dateStr] || [];
-        this.openDayDetailModal(dateStr, reelsOnDate, navigateTo, openModal, enableFilming, enableTrialReels);
+        this.openDayDetailModal(dateStr, reelsOnDate, navigateTo, openModal, enableFilming, enableTrialReels, isEditServiceEnabled(profile));
       });
     });
 
@@ -24222,7 +25188,7 @@ const ScheduleView = {
     });
   },
 
-  openDayDetailModal(dateStr, reels, navigateTo, openModal, enableFilming = false, enableTrialReels = true) {
+  openDayDetailModal(dateStr, reels, navigateTo, openModal, enableFilming = false, enableTrialReels = true, editOn = false) {
     const modalOverlay = document.getElementById('modal-overlay');
     const modalBody = document.getElementById('modal-body');
     const modalTitle = document.getElementById('modal-title');
@@ -24343,6 +25309,11 @@ const ScheduleView = {
                       : ''
                   }
                   ${
+                    reel.edit_job && editOn
+                      ? `<button class="btn btn-secondary btn-sm btn-detail-edited" data-id="${reel.id}">${reel.edit_job.status === 'ready' ? '📲 Edited Reel' : '✂️ Editing…'}</button>`
+                      : ''
+                  }
+                  ${
                     !isPosted
                       ? `<button class="btn btn-primary btn-sm btn-detail-post" data-id="${reel.id}">Mark Posted</button>`
                       : enableTrialReels && reel.is_trial_reel ? `<button class="btn btn-secondary btn-sm btn-detail-feedback" data-id="${reel.id}">Log 3-Day Feedback</button>` : ''
@@ -24359,6 +25330,12 @@ const ScheduleView = {
     modalOverlay.classList.remove('hidden');
 
     // Handle detail modal buttons
+    modalBody.querySelectorAll('.btn-detail-edited').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        const reel = await db.getScheduledReel(e.currentTarget.dataset.id);
+        if (reel) openModal('editedReel', { reel });
+      });
+    });
     modalBody.querySelectorAll('.btn-detail-film').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         const id = e.currentTarget.dataset.id;
@@ -24367,6 +25344,10 @@ const ScheduleView = {
           reel.status = 'filmed';
           reel.is_filmed = true;
           await db.saveScheduledReel(reel);
+          if (editOn && !reel.edit_job) {
+            openModal('editRequest', { reel });
+            return;
+          }
           showToast('Marked as Filmed!', 'success');
           modalOverlay.classList.add('hidden');
           ScheduleView.render(document.getElementById('view-container'), navigateTo, openModal);
@@ -25273,6 +26254,7 @@ const LibraryView = {
 
 
 
+
 const DEV_ACCESS_KEYS = new Set(['kg-01', 'sm-01', 'tj-01', 'clinic-growth']);
 
 function cardHead(icon, title, description) {
@@ -25280,7 +26262,7 @@ function cardHead(icon, title, description) {
 }
 
 const SettingsView = {
-  async render(container, navigateTo) {
+  async render(container, navigateTo, openModal) {
     const profile = await db.getProfile();
     const timeShift = getTimeShiftDays();
     const devToolsEnabled = getDevToolsEnabled();
@@ -25289,6 +26271,9 @@ const SettingsView = {
     const webdavConfig = webdav;
     const isWebDavConfigured = Boolean(webdav.url && webdav.username && webdav.password);
     const webdavMeta = webdav;
+    const editSummary = devToolsEnabled ? await getEditJobsSummary() : null;
+    const mockDelay = getMockDelaySeconds();
+    const serviceConfig = getServiceConfig();
 
     container.innerHTML = `
       <div class="settings-shell">
@@ -25422,6 +26407,29 @@ const SettingsView = {
             ${!devToolsEnabled ? `<form class="dev-access-panel hidden" id="dev-access-form"><label class="form-label" for="dev-access-key">Developer access key</label><input id="dev-access-key" type="password" class="form-input" autocomplete="off" autocapitalize="none" spellcheck="false"><div class="settings-card-actions"><button class="btn btn-primary btn-sm" type="submit">Unlock developer options</button></div></form>` : `<div class="dev-tools-panel"><h4>Developer tools are active</h4><p>These testing controls are available only for this browser session.</p><div class="settings-card-actions"><button class="btn btn-accent btn-sm" id="btn-test-time-travel">⏩ Add 3 days</button>${timeShift !== 0 ? '<button class="btn btn-secondary btn-sm" id="btn-reset-time-travel">Reset to today</button>' : ''}<button class="btn btn-secondary btn-sm" id="btn-load-demo-settings">Load Cardiology demo</button></div><p style="margin-top:10px; margin-bottom:0; color:${timeShift ? 'var(--accent-purple)' : 'var(--text-tertiary)'};">${timeShift ? `Time shift active: +${timeShift} days` : 'System date: actual today'}</p></div>`}
           </section>
 
+          ${devToolsEnabled ? `
+          <section class="card settings-card settings-card-wide" id="section-edit-service">
+            ${cardHead('✂️', 'Edit service <span class="action-card-badge badge-purple" style="margin-left:6px;">Beta · test mode</span>', 'After you mark a reel filmed, upload the raw takes and a style brief. The edited reel comes back as a post task with a Share to Instagram button.')}
+            <div class="settings-choice"><input type="checkbox" id="setting-enable-edit-service" ${profile.enableEditService ? 'checked' : ''}><div><label for="setting-enable-edit-service">Enable edit service</label><p>${profile.enableFilmingWorkflow ? 'Mark Filmed will ask for raw footage.' : '<strong>Needs the filming status workflow</strong> (Workflow card) — it is turned on with this.'}</p></div></div>
+            <div class="settings-form-grid" style="margin-top:14px;">
+              <div class="form-group"><label class="form-label" for="setting-edit-mode">Editor</label><select id="setting-edit-mode" class="form-select"><option value="mock" ${serviceConfig.mode === 'mock' ? 'selected' : ''}>Test mode (returns your clip unchanged)</option><option value="live" ${serviceConfig.mode === 'live' ? 'selected' : ''}>Live (edited by Claude on the editing PC)</option></select></div>
+              <div class="form-group"><label class="form-label" for="setting-edit-key">Edit service key</label><input type="password" id="setting-edit-key" class="form-input" autocomplete="off" spellcheck="false" placeholder="cmk_…" value="${escapeHtml(serviceConfig.key)}"></div>
+            </div>
+            <p class="settings-helper" id="edit-service-status">${serviceConfig.mode === 'live' ? (serviceConfig.key ? 'Checking credits…' : 'Live mode needs a key: create one with edit-worker/admin.mjs.') : 'Test mode: nothing leaves this device.'}</p>
+            <div class="settings-card-actions"><button class="btn btn-primary btn-sm" id="btn-save-edit-service">Save editor settings</button></div>
+            <div class="dev-tools-panel" style="margin-top:14px;">
+              <h4>Test controls (mock editor)</h4>
+              <p>No editing happens yet: after the delay, the &ldquo;edited&rdquo; reel is your first uploaded clip, unchanged. Videos stay on this device only.</p>
+              <div class="form-group" style="margin-top:10px; max-width:320px;"><label class="form-label" for="setting-edit-mock-delay">Mock edit time</label><select id="setting-edit-mock-delay" class="form-select">${[[0, 'Instant'], [15, '15 seconds'], [60, '1 minute'], [300, '5 minutes']].map(([v, l]) => `<option value="${v}" ${mockDelay === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+              <p style="margin:6px 0 0;">${editSummary.editing.length} editing · ${editSummary.ready.length} ready to post · ${editSummary.posted.length} posted</p>
+              <div class="settings-card-actions">
+                <button class="btn btn-accent btn-sm" id="btn-edit-test-today">▶ Run test on a new reel for today</button>
+                <button class="btn btn-secondary btn-sm" id="btn-edit-test-clip">Download a test clip</button>
+                <button class="btn btn-secondary btn-sm" id="btn-edit-finish-now" ${editSummary.editing.length ? '' : 'disabled'}>Finish all edits now</button>
+                <button class="btn btn-danger btn-sm" id="btn-edit-clear">Clear edit jobs & videos</button>
+              </div>
+            </div>
+          </section>` : ''}
           <section class="card settings-card settings-card-wide settings-danger">${cardHead('⚠️', 'Reset workspace', 'Permanently delete insights, notes, scripts, and scheduled reels from this browser.')}<div class="settings-card-actions"><button class="btn btn-danger" id="btn-reset-all-data">Delete all data & reset workspace</button></div></section>
         </div>
       </div>`;
@@ -25493,7 +26501,7 @@ const SettingsView = {
       }
       WebDAVClient.saveConfig(config);
       showToast('WebDAV settings saved.', 'success');
-      this.render(container, navigateTo);
+      this.render(container, navigateTo, openModal);
     });
 
     document.getElementById('btn-test-webdav')?.addEventListener('click', async () => {
@@ -25520,7 +26528,7 @@ const SettingsView = {
       try {
         const result = await WebDAVClient.syncNow();
         showToast(result.message || 'Sync completed successfully.', result.action === 'skipped' ? 'info' : 'success');
-        this.render(container, navigateTo);
+        this.render(container, navigateTo, openModal);
       } catch (err) {
         showToast(`Sync failed: ${err.message}`, 'error');
       } finally {
@@ -25535,7 +26543,7 @@ const SettingsView = {
       try {
         const result = await WebDAVClient.pushToCloud();
         showToast(result.message, 'success');
-        this.render(container, navigateTo);
+        this.render(container, navigateTo, openModal);
       } catch (err) {
         showToast(`Push failed: ${err.message}`, 'error');
       } finally {
@@ -25551,7 +26559,7 @@ const SettingsView = {
         const result = await WebDAVClient.pullFromCloud();
         if (result.found) {
           showToast(result.message, 'success');
-          this.render(container, navigateTo);
+          this.render(container, navigateTo, openModal);
         } else {
           showToast(result.message, 'info');
         }
@@ -25566,24 +26574,73 @@ const SettingsView = {
       if (confirm('Disconnect WebDAV sync? Your local data will remain intact in this browser.')) {
         WebDAVClient.clearConfig();
         showToast('WebDAV disconnected. App is now local-first only.', 'info');
-        this.render(container, navigateTo);
+        this.render(container, navigateTo, openModal);
       }
     });
 
     document.getElementById('setting-dev-tools')?.addEventListener('change', (event) => {
       if (event.target.checked && !getDevToolsEnabled()) { event.target.checked = false; document.getElementById('dev-access-form')?.classList.remove('hidden'); document.getElementById('dev-access-key')?.focus(); }
-      else if (!event.target.checked) { setDevToolsEnabled(false); showToast('Developer options locked.', 'info'); this.render(container, navigateTo); }
+      else if (!event.target.checked) { setDevToolsEnabled(false); showToast('Developer options locked.', 'info'); this.render(container, navigateTo, openModal); }
     });
     document.getElementById('dev-access-form')?.addEventListener('submit', async (event) => {
       event.preventDefault(); const key = document.getElementById('dev-access-key').value.trim();
       if (!DEV_ACCESS_KEYS.has(key.toLowerCase())) { showToast('Incorrect access key.', 'error'); return; }
       setDevToolsEnabled(true);
       if (key.toLowerCase() === 'clinic-growth') { await populateSampleDoctorWorkspace(); showToast('Clinic growth insights loaded.', 'success'); navigateTo('dashboard'); return; }
-      showToast('Developer options unlocked for this session.', 'success'); this.render(container, navigateTo);
+      showToast('Developer options unlocked for this session.', 'success'); this.render(container, navigateTo, openModal);
     });
-    document.getElementById('btn-test-time-travel')?.addEventListener('click', () => { setTimeShiftDays(getTimeShiftDays() + 3); showToast('System date advanced by 3 days.', 'success'); this.render(container, navigateTo); });
-    document.getElementById('btn-reset-time-travel')?.addEventListener('click', () => { setTimeShiftDays(0); showToast('System date reset to today.', 'info'); this.render(container, navigateTo); });
+    document.getElementById('btn-test-time-travel')?.addEventListener('click', () => { setTimeShiftDays(getTimeShiftDays() + 3); showToast('System date advanced by 3 days.', 'success'); this.render(container, navigateTo, openModal); });
+    document.getElementById('btn-reset-time-travel')?.addEventListener('click', () => { setTimeShiftDays(0); showToast('System date reset to today.', 'info'); this.render(container, navigateTo, openModal); });
     document.getElementById('btn-load-demo-settings')?.addEventListener('click', async () => { await populateSampleDoctorWorkspace(); showToast('Cardiology demo workspace loaded.', 'success'); navigateTo('dashboard'); });
+
+    // Edit service (developer-gated beta)
+    document.getElementById('setting-enable-edit-service')?.addEventListener('change', async (event) => {
+      const enabled = event.target.checked;
+      await saveProfile(enabled ? { enableEditService: true, enableFilmingWorkflow: true } : { enableEditService: false }, enabled ? 'Edit service enabled (test mode).' : 'Edit service disabled.');
+      this.render(container, navigateTo, openModal);
+    });
+    document.getElementById('btn-save-edit-service')?.addEventListener('click', async () => {
+      const mode = document.getElementById('setting-edit-mode').value;
+      const key = document.getElementById('setting-edit-key').value.trim();
+      setServiceConfig({ mode, key });
+      if (mode === 'live' && key) {
+        try { const info = await getAccountInfo(); showToast(`Connected as ${info.name}: ${info.credits} credits.`, 'success'); }
+        catch (error) { showToast(`Saved, but the edit service said: ${error.message}`, 'error', 6000); }
+      } else showToast(mode === 'live' ? 'Add your edit service key to use live mode.' : 'Test mode saved.', 'info');
+      this.render(container, navigateTo, openModal);
+    });
+    if (devToolsEnabled && serviceConfig.mode === 'live' && serviceConfig.key) {
+      getAccountInfo()
+        .then((info) => { const el = document.getElementById('edit-service-status'); if (el) el.textContent = `Live · ${info.name} · ${info.credits} credits (1 credit = ₹100)`; })
+        .catch((error) => { const el = document.getElementById('edit-service-status'); if (el) el.textContent = `Live mode, but the edit service is unreachable: ${error.message}`; });
+    }
+    document.getElementById('setting-edit-mock-delay')?.addEventListener('change', (event) => { setMockDelaySeconds(Number(event.target.value)); showToast('Mock edit time saved.', 'success'); });
+    document.getElementById('btn-edit-test-today')?.addEventListener('click', async () => {
+      if (!profile.enableEditService || !profile.enableFilmingWorkflow) await saveProfile({ enableEditService: true, enableFilmingWorkflow: true });
+      const now = new Date().toISOString();
+      const reel = {
+        id: uuidv4(), script_id: null, insight_id: null, source: 'edit_service_test',
+        title: `Edit service test ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+        format: 'Custom Script', hook: 'This is a test hook for the edit service.', script: 'Test script body.', cta: 'Comment TEST for more.',
+        estimated_duration: '', scheduled_date: formatDateForInput(getSystemDate()), status: 'filmed', is_filmed: true,
+        is_locked: true, is_main_reel: false, created_at: now, updated_at: now
+      };
+      await db.saveScheduledReel(reel);
+      await navigateTo('dashboard');
+      openModal?.('editRequest', { reel });
+    });
+    document.getElementById('btn-edit-test-clip')?.addEventListener('click', async (event) => {
+      const btn = event.currentTarget; btn.disabled = true; btn.textContent = 'Recording…';
+      try { downloadFile(await generateTestClip()); } catch (error) { showToast(error.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = 'Download a test clip'; }
+    });
+    document.getElementById('btn-edit-finish-now')?.addEventListener('click', async () => { const count = await finishAllEditsNow(); showToast(`${count} edit${count === 1 ? '' : 's'} finished.`, 'success'); this.render(container, navigateTo, openModal); });
+    document.getElementById('btn-edit-clear')?.addEventListener('click', async () => {
+      if (!confirm('Remove every edit job and delete the stored videos from this device? Reels stay on the calendar.')) return;
+      const count = await clearAllEditJobs();
+      showToast(`Cleared ${count} edit job${count === 1 ? '' : 's'}.`, 'info');
+      this.render(container, navigateTo, openModal);
+    });
 
     document.getElementById('btn-export-json')?.addEventListener('click', async () => { const backup = await db.exportFullDatabase(); const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })); const link = document.createElement('a'); link.href = url; link.download = `doctor-content-os-backup-${new Date().toISOString().slice(0, 10)}.json`; link.click(); URL.revokeObjectURL(url); showToast('Backup JSON downloaded.', 'success'); });
     document.getElementById('btn-import-json-trigger')?.addEventListener('click', () => document.getElementById('input-file-backup')?.click());
@@ -26626,6 +27683,8 @@ class IdeaMateTutorial extends WorkflowTutorial {
 
 
 
+
+
 class ContentOSApp {
   constructor() {
     this.currentView = 'dashboard';
@@ -26685,6 +27744,16 @@ class ContentOSApp {
     window.addEventListener('contentmate-data-changed', () => {
       WebDAVClient.scheduleAutoPush();
     });
+
+    // Edit service: a finished edit becomes a post task on the dashboard.
+    window.addEventListener('contentmate-edit-updated', (event) => {
+      const status = event.detail?.status;
+      if (status !== 'ready' && status !== 'failed') return;
+      if (status === 'ready') showToast('Your edited reel is ready to post.', 'success', 5000);
+      else showToast('An edit could not be completed. Open it on the dashboard for details.', 'error', 6000);
+      if (!this.modalActive && ['dashboard', 'schedule'].includes(this.currentView)) this.navigateTo(this.currentView);
+    });
+    resumeEditJobs().catch((error) => console.error('Could not resume edit jobs', error));
 
     // 6. Initial View Load
     const hash = window.location.hash.replace(/^#/, '');
@@ -26856,6 +27925,8 @@ class ContentOSApp {
       manualScript: 'Add Your Own Script',
       trialFeedback: '3-Day Trial Reel Feedback',
       scriptDetail: 'Reel Script',
+      editRequest: 'Send Footage for Editing',
+      editedReel: 'Edited Reel',
       onboarding: 'Welcome to Content Mate'
     };
 
@@ -26993,6 +28064,11 @@ class ContentOSApp {
         this.closeModal();
         await this.navigateTo(this.currentView);
       });
+    } else if (modalType === 'editRequest' || modalType === 'editedReel') {
+      const refresh = () => this.navigateTo(this.currentView);
+      const Modal = modalType === 'editRequest' ? EditRequestModal : EditedReelModal;
+      this.modalBody.scrollTop = 0;
+      Modal.render(this.modalBody, { ...options, openModal: this.openModal.bind(this) }, this.closeModal.bind(this), refresh).then(() => { this.modalBody.scrollTop = 0; });
     } else if (modalType === 'onboarding') {
       this.renderOnboarding(options.profile);
     }

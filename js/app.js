@@ -22,6 +22,8 @@ import { showInstallPrompt, showQueuedInstallPrompt } from './installPrompt.js';
 import { rescheduleMissedPosts } from './scheduler.js';
 import { formatDate, getSystemDate, escapeHtml, showToast, copyToClipboard } from './utils.js';
 import { WebDAVClient } from './webdav.js';
+import { EditRequestModal, EditedReelModal } from './components/editRequest.js';
+import { resumeEditJobs } from './editService.js';
 
 class ContentOSApp {
   constructor() {
@@ -82,6 +84,16 @@ class ContentOSApp {
     window.addEventListener('contentmate-data-changed', () => {
       WebDAVClient.scheduleAutoPush();
     });
+
+    // Edit service: a finished edit becomes a post task on the dashboard.
+    window.addEventListener('contentmate-edit-updated', (event) => {
+      const status = event.detail?.status;
+      if (status !== 'ready' && status !== 'failed') return;
+      if (status === 'ready') showToast('Your edited reel is ready to post.', 'success', 5000);
+      else showToast('An edit could not be completed. Open it on the dashboard for details.', 'error', 6000);
+      if (!this.modalActive && ['dashboard', 'schedule'].includes(this.currentView)) this.navigateTo(this.currentView);
+    });
+    resumeEditJobs().catch((error) => console.error('Could not resume edit jobs', error));
 
     // 6. Initial View Load
     const hash = window.location.hash.replace(/^#/, '');
@@ -253,6 +265,8 @@ class ContentOSApp {
       manualScript: 'Add Your Own Script',
       trialFeedback: '3-Day Trial Reel Feedback',
       scriptDetail: 'Reel Script',
+      editRequest: 'Send Footage for Editing',
+      editedReel: 'Edited Reel',
       onboarding: 'Welcome to Content Mate'
     };
 
@@ -390,6 +404,11 @@ class ContentOSApp {
         this.closeModal();
         await this.navigateTo(this.currentView);
       });
+    } else if (modalType === 'editRequest' || modalType === 'editedReel') {
+      const refresh = () => this.navigateTo(this.currentView);
+      const Modal = modalType === 'editRequest' ? EditRequestModal : EditedReelModal;
+      this.modalBody.scrollTop = 0;
+      Modal.render(this.modalBody, { ...options, openModal: this.openModal.bind(this) }, this.closeModal.bind(this), refresh).then(() => { this.modalBody.scrollTop = 0; });
     } else if (modalType === 'onboarding') {
       this.renderOnboarding(options.profile);
     }

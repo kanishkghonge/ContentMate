@@ -430,6 +430,8 @@ export const db = {
     }
     // Clear localStorage
     localStorage.clear();
+    // Edit service videos live in their own database.
+    try { indexedDB.deleteDatabase('ContentMate_EditMedia'); } catch { /* ignore */ }
 
     // A reset returns to first-run onboarding with a clean workspace.
     await this.saveProfile({
