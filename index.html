@@ -35,7 +35,8 @@
     rel="stylesheet">
 
   <!-- Main Stylesheet -->
-  <link rel="stylesheet" href="index.css?v=20261203003">
+  <link rel="stylesheet" href="index.css?v=20261210001">
+  <link rel="stylesheet" href="lite.css?v=20261210001">
 </head>
 
 <body>
@@ -287,6 +288,9 @@
     </div>
   </div>
 
+  <!-- Content Mate Lite renders here when the workspace is in Lite mode -->
+  <div id="lite-root" class="hidden"></div>
+
   <!-- Global Modal Sheet Container (Bottom sheet on mobile, centered on desktop) -->
   <div class="modal-overlay hidden" id="modal-overlay">
     <div class="modal-card" id="modal-card">
@@ -310,7 +314,7 @@
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
   <!-- Standalone application bundle: works when opened directly or served over HTTP. -->
-  <script src="js/app.bundle.js?v=20261203003"></script>
+  <script src="js/app.bundle.js?v=20261210001"></script>
 </body>
 
 </html>

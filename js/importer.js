@@ -219,7 +219,7 @@ function tryParseJSON(candidate) {
  * that handles escaped quotes, Unicode escapes, multi-line strings, and JS
  * comments in AI responses.
  */
-function extractJSONObject(text) {
+export function extractJSONObject(text) {
   // Normalize smart/typographic punctuation FIRST so that every downstream
   // helper — stripComments, findMatchingBrace, and tryParseJSON — always
   // operates on ASCII-clean text.  Both stripComments and findMatchingBrace

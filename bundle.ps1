@@ -27,6 +27,7 @@ $FILES_TO_BUNDLE = @(
   'js/components/settings.js',
   'js/components/ideaMateView.js',
   'js/tutorial.js',
+  'js/lite.js',
   'js/app.js'
 )
 

@@ -55,9 +55,9 @@ WRITING INSTRUCTIONS
 {{writing_instructions}}
 
 JSON OUTPUT CONTRACT — LOCKED
-Return only one complete JSON object. No markdown fence, preface, explanation, comments, or trailing comma.
+OUTPUT JSON CODE ONLY. Your entire reply must be a single ${'```json'} code block containing one complete JSON object, and nothing else: no greeting, preface, explanation, summary, notes, follow-up questions, comments, or trailing commas before or after the code block.
 
-The response is pasted directly into JSON.parse(). Before sending, silently validate the entire response as JSON.
+The doctor copies that code block and pastes it into an app that runs JSON.parse(). Before sending, silently validate the entire JSON.
 - Use double quotes for every key and every string value.
 - Keep every field value on one JSON string line. Represent any needed line break as \n, not as a literal line break.
 - Use apostrophes for dialogue where possible. If a double quote is needed inside a string, escape it as \".

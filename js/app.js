@@ -24,6 +24,7 @@ import { formatDate, getSystemDate, escapeHtml, showToast, copyToClipboard } fro
 import { WebDAVClient } from './webdav.js';
 import { EditRequestModal, EditedReelModal } from './components/editRequest.js';
 import { resumeEditJobs } from './editService.js';
+import { LiteApp, submitOnboardingLead } from './lite.js';
 
 class ContentOSApp {
   constructor() {
@@ -58,6 +59,9 @@ class ContentOSApp {
     }
 
     const updatedProfile = await db.getProfile();
+    // Pro is the default. Lite is unlocked by typing LITE in Settings → Developer options.
+    this.mode = updatedProfile.appMode === 'lite' ? 'lite' : 'pro';
+    window.addEventListener('contentmate-set-mode', (event) => this.setMode(event.detail?.mode));
     const sideName = document.getElementById('sidebar-dr-name');
     if (sideName) sideName.textContent = updatedProfile.name || 'Doctor Workspace';
 
@@ -91,9 +95,14 @@ class ContentOSApp {
       if (status !== 'ready' && status !== 'failed') return;
       if (status === 'ready') showToast('Your edited reel is ready to post.', 'success', 5000);
       else showToast('An edit could not be completed. Open it on the dashboard for details.', 'error', 6000);
-      if (!this.modalActive && ['dashboard', 'schedule'].includes(this.currentView)) this.navigateTo(this.currentView);
+      if (this.mode !== 'lite' && !this.modalActive && ['dashboard', 'schedule'].includes(this.currentView)) this.navigateTo(this.currentView);
     });
     resumeEditJobs().catch((error) => console.error('Could not resume edit jobs', error));
+
+    if (this.mode === 'lite') {
+      await LiteApp.init(this);
+      return;
+    }
 
     // 6. Initial View Load
     const hash = window.location.hash.replace(/^#/, '');
@@ -168,8 +177,17 @@ class ContentOSApp {
     }
   }
 
+  async setMode(mode) {
+    if (mode !== 'lite' && mode !== 'pro') return;
+    const profile = await db.getProfile();
+    await db.saveProfile({ ...profile, appMode: mode });
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    window.location.reload();
+  }
+
   setupNavigation() {
     window.addEventListener('hashchange', () => {
+      if (this.mode === 'lite') return;
       const hash = window.location.hash.replace(/^#/, '');
       this.navigateTo(hash || 'dashboard');
     });
@@ -270,9 +288,12 @@ class ContentOSApp {
       onboarding: 'Welcome to Content Mate'
     };
 
-    this.modalTitle.textContent = titles[modalType] || 'Action Sheet';
+    this.modalTitle.textContent = options.title || titles[modalType] || 'Action Sheet';
 
-    if (modalType === 'insightCreate') {
+    if (modalType === 'custom') {
+      this.modalBody.scrollTop = 0;
+      options.render?.(this.modalBody, this.closeModal.bind(this));
+    } else if (modalType === 'insightCreate') {
       InsightCreateModal.render(this.modalBody, options, this.closeModal.bind(this), this.openModal.bind(this));
     } else if (modalType === 'quickNote') {
       this.modalBody.innerHTML = `
@@ -444,26 +465,7 @@ class ContentOSApp {
       });
       
       // Send data to Split Forms if not skipped
-      if (!skipped && draft.name && draft.specialty && draft.phone) {
-        try {
-          const formData = new FormData();
-          formData.append('access_key', '5fc5fab47e2d48d7aa239e04af579c3b');
-          formData.append('name', draft.name);
-          formData.append('specialty', draft.specialty);
-          formData.append('phone', draft.phone);
-          formData.append('audience', draft.audience);
-          formData.append('timestamp', new Date().toISOString());
-          
-          const response = await fetch('https://splitforms.com/api/submit', {
-            method: 'POST',
-            body: formData
-          });
-          const result = await response.json();
-          console.log('Split Forms submission:', result.success ? 'success' : 'failed');
-        } catch (error) {
-          console.error('Split Forms error:', error);
-        }
-      }
+      if (!skipped) await submitOnboardingLead({ ...draft, mode: 'pro' });
       
       updateSidebarName(draft.name);
       this.onboardingActive = false;

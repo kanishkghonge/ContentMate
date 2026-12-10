@@ -337,6 +337,8 @@ export const SettingsView = {
     });
     document.getElementById('dev-access-form')?.addEventListener('submit', async (event) => {
       event.preventDefault(); const key = document.getElementById('dev-access-key').value.trim();
+      // Hidden switch: LITE turns this workspace into Content Mate Lite (same data).
+      if (key.toLowerCase() === 'lite') { showToast('Switching to Content Mate Lite…', 'success'); window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'lite' } })); return; }
       if (!DEV_ACCESS_KEYS.has(key.toLowerCase())) { showToast('Incorrect access key.', 'error'); return; }
       setDevToolsEnabled(true);
       if (key.toLowerCase() === 'clinic-growth') { await populateSampleDoctorWorkspace(); showToast('Clinic growth insights loaded.', 'success'); navigateTo('dashboard'); return; }
