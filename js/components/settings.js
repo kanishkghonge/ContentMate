@@ -6,6 +6,7 @@ import { populateSampleDoctorWorkspace } from '../sampleData.js';
 import { showToast, escapeHtml, getTimeShiftDays, setTimeShiftDays, getDevToolsEnabled, setDevToolsEnabled, getSystemDate, formatDateForInput, uuidv4 } from '../utils.js';
 import { getDefaultWritingInstructions } from '../prompt.js';
 import { getWebDavSettings } from '../webdav.js';
+import { isClaudeLinkEnabled, setClaudeLinkEnabled } from '../claudeBridge.js';
 import { getMockDelaySeconds, setMockDelaySeconds, finishAllEditsNow, clearAllEditJobs, generateTestClip, downloadFile, getEditJobsSummary, getServiceConfig, setServiceConfig, getAccountInfo } from '../editService.js';
 
 const DEV_ACCESS_KEYS = new Set(['kg-01', 'sm-01', 'tj-01', 'clinic-growth']);
@@ -338,6 +339,8 @@ export const SettingsView = {
     document.getElementById('dev-access-form')?.addEventListener('submit', async (event) => {
       event.preventDefault(); const key = document.getElementById('dev-access-key').value.trim();
       // Hidden switch: LITE turns this workspace into Content Mate Lite (same data).
+      // Hidden switch: CLAUDE toggles the local Claude link (MCP bridge) for this browser.
+      if (key.toLowerCase() === 'claude') { const on = !isClaudeLinkEnabled(); setClaudeLinkEnabled(on); showToast(on ? 'Claude link on. Claude can now use Content Mate on this PC.' : 'Claude link off.', on ? 'success' : 'info'); document.getElementById('dev-access-key').value = ''; return; }
       if (key.toLowerCase() === 'lite') { showToast('Switching to Content Mate Lite…', 'success'); window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'lite' } })); return; }
       if (!DEV_ACCESS_KEYS.has(key.toLowerCase())) { showToast('Incorrect access key.', 'error'); return; }
       setDevToolsEnabled(true);

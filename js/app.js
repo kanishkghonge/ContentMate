@@ -25,6 +25,7 @@ import { WebDAVClient } from './webdav.js';
 import { EditRequestModal, EditedReelModal } from './components/editRequest.js';
 import { resumeEditJobs } from './editService.js';
 import { LiteApp, submitOnboardingLead } from './lite.js';
+import { startClaudeBridge } from './claudeBridge.js';
 
 class ContentOSApp {
   constructor() {
@@ -683,6 +684,7 @@ class ContentOSApp {
 
 // Initialize on DOM load
 document.addEventListener('DOMContentLoaded', () => {
+  startClaudeBridge();
   const app = new ContentOSApp();
   app.init().catch((error) => {
     console.error('[Content Mate startup]', error);
