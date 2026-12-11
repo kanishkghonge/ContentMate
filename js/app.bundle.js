@@ -28809,6 +28809,19 @@ const CLAUDE_COMMANDS = {
     };
   },
 
+  async update_profile(fields = {}) {
+    const p = await db.getProfile();
+    const map = { name: 'name', specialty: 'specialty', audience: 'audience', language: 'language', tone: 'tone', reel_length: 'reelLength', cta_preference: 'cta', clinic: 'clinicName', instagram: 'instagram', top_scripts_context: 'topScriptsContext', writing_instructions: 'writingInstructions' };
+    const changed = [];
+    Object.entries(map).forEach(([k, key]) => {
+      if (typeof fields[k] === 'string' && fields[k].trim()) { p[key] = fields[k].trim(); changed.push(k); }
+    });
+    if (!changed.length) throw new Error('Give at least one field to change.');
+    p.onboarded = true;
+    await db.saveProfile(p);
+    return { changed };
+  },
+
   async list_ideas({ needs_scripts = false, limit = 50 } = {}) {
     const [insights, scripts] = await Promise.all([db.getInsights(), db.getScripts()]);
     let list = insights.map((i) => claudeIdeaSummary(i, scripts));

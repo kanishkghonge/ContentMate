@@ -63,6 +63,23 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} }
   },
   {
+    name: 'contentmate_update_profile',
+    description: 'Update the doctor profile. Only the fields you pass change. writing_instructions replaces the editable writing-direction part of the script brief (the JSON contract stays fixed).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' }, specialty: { type: 'string' },
+        audience: { type: 'string', description: 'Patients, Doctors or Both.' },
+        language: { type: 'string', description: 'English, Hinglish, Hindi, Marathi, Telugu, Kannada or Punjabi.' },
+        tone: { type: 'string', description: 'Conversational & empathetic, Authoritative & evidence-based or Friendly & approachable.' },
+        reel_length: { type: 'string', description: 'e.g. 45-60s.' },
+        cta_preference: { type: 'string' }, clinic: { type: 'string' }, instagram: { type: 'string' },
+        top_scripts_context: { type: 'string', description: 'none, 3, 5 or 10.' },
+        writing_instructions: { type: 'string' }
+      }
+    }
+  },
+  {
     name: 'contentmate_list_ideas',
     description: 'List clinical ideas (insights) in Content Mate with how many scripts each has and their review status.',
     inputSchema: {
@@ -153,6 +170,7 @@ const TOOLS = [
 const COMMAND_FOR_TOOL = {
   contentmate_status: 'status',
   contentmate_get_profile: 'get_profile',
+  contentmate_update_profile: 'update_profile',
   contentmate_list_ideas: 'list_ideas',
   contentmate_get_idea: 'get_idea',
   contentmate_get_script_brief: 'get_script_brief',
