@@ -945,3 +945,121 @@ export class IdeaMateTutorial extends WorkflowTutorial {
     }
   }
 }
+
+/**
+ * Content Mate Lite tour: five short stops on the real Lite screens, ending
+ * with an invitation to try Pro. It never creates scripts or ideas.
+ */
+export class LiteTutorial extends WorkflowTutorial {
+  constructor(app, lite) {
+    super(app);
+    this.lite = lite;
+    this.totalSteps = 6;
+    this.exitMessage = 'Exit the tour? You can replay it anytime from your settings (tap your initials).';
+  }
+
+  async start() {
+    if (this.lite.tab !== 'ideas') await this.lite.go('ideas');
+    await this.waitForElement('.lite-ideas');
+    this.mount();
+    this.next();
+  }
+
+  async finish(skipped = false, { openPro = false } = {}) {
+    const profile = await db.getProfile();
+    await db.saveProfile({ ...profile, liteTutorialSeen: true });
+    this.completed = true;
+    this.cleanup();
+    if (openPro) {
+      window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'pro' } }));
+      return;
+    }
+    showToast(skipped ? 'Tour closed. Replay it from your settings anytime.' : 'You’re all set. Pick a few ideas to start!', 'success');
+  }
+
+  /** The first selector that is actually on screen (desktop and phone use different tab bars). */
+  visible(...selectors) {
+    return selectors.find((selector) => [...document.querySelectorAll(selector)].some((node) => node.offsetParent !== null)) || selectors[0];
+  }
+
+  next() {
+    const eyebrow = 'How Lite works';
+    switch (this.step) {
+      case 0:
+        this.show({
+          eyebrow,
+          title: 'Hi! I’m your content intern.',
+          body: 'Posting regularly takes about 5 minutes a week with me. Here’s the whole routine:',
+          diagram: `<ol class="lite-tour-flow">
+            <li><span>1</span>Pick patient questions</li>
+            <li><span>2</span>Answer them in your words</li>
+            <li><span>3</span>ChatGPT writes, you check</li>
+            <li><span>4</span>I schedule. You film.</li></ol>`,
+          primary: 'Show me',
+          onPrimary: () => { this.card.classList.remove('tutorial-centered'); this.step++; this.next(); },
+          back: false,
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      case 1:
+        this.show({
+          eyebrow,
+          title: 'Real questions your patients ask',
+          body: 'I already picked a few for this week. Tap one to select or unselect it. Tap <strong>×</strong> to swap one you don’t like.',
+          target: '#lite-ideas-first',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 2:
+        this.show({
+          eyebrow,
+          title: 'Then tap Write',
+          body: 'You’ll jot down how <em>you</em> would answer each question, a few lines is plenty. I turn that into a ChatGPT prompt you can read and edit, and you check every script before it’s scheduled.',
+          target: this.visible('#lite-write', '.lite-add'),
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 3:
+        this.show({
+          eyebrow,
+          title: 'Your calendar fills itself',
+          body: 'Scripts and captions land on your posting days automatically. Missed a day? I quietly move it to the next free one.',
+          target: this.visible('.lite-tab[data-tab="calendar"]', '.lite-tab-d[data-tab="calendar"]'),
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 4:
+        this.show({
+          eyebrow,
+          title: 'Home tells you what to film today',
+          body: 'Open the app, see today’s script, film it, tap done. Your settings (language, how often you post, video length) live behind your initials.',
+          target: this.visible('.lite-tab[data-tab="home"]', '.lite-tab-d[data-tab="home"]'),
+          additionalTargets: ['#lite-avatar'],
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 5:
+        this.show({
+          eyebrow: 'One more thing',
+          title: 'Want to learn about more features?',
+          body: 'Check out <strong>Content Mate Pro</strong>: test several versions of a script as trial reels, review scripts card by card, keep clinic notes, a script library, cloud sync and more. It’s only called Pro because it has a lot more in it. <strong>It’s free too</strong>, and you can come back to Lite anytime.',
+          diagram: '<div class="tutorial-awakening" aria-hidden="true"><span class="tutorial-awakening-core">⚡</span></div>',
+          primary: 'Check out Pro',
+          onPrimary: () => this.finish(false, { openPro: true }),
+          secondary: 'Stay in Lite',
+          onSecondary: () => this.finish(false),
+          back: true,
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      default:
+        this.finish(false);
+    }
+  }
+}

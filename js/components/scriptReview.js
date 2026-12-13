@@ -6,7 +6,7 @@
 import { db } from '../db.js';
 import { getFormatById } from '../formats.js';
 import { scheduleAcceptedScript } from '../scheduler.js';
-import { showToast, escapeHtml } from '../utils.js';
+import { showToast, escapeHtml, formatRelativeDate } from '../utils.js';
 
 export const ScriptReviewView = {
   queue: [],
@@ -27,9 +27,79 @@ export const ScriptReviewView = {
     this.renderCurrentCard(container, navigateTo, openModal);
   },
 
+  /**
+   * Under the deck: the doctor's notes and the scripts they junked, so
+   * nothing they wrote or rejected is lost from view.
+   */
+  async renderExtras(container, navigateTo, openModal) {
+    const host = document.createElement('div');
+    host.className = 'review-extras';
+    host.id = 'review-extras';
+    container.querySelector('#review-extras')?.remove();
+    container.appendChild(host);
+
+    const [notes, scripts] = await Promise.all([db.getNotes(), db.getScripts()]);
+    if (!host.isConnected) return;
+    const activeNotes = notes.filter((note) => !note.is_archived).sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    const junked = scripts.filter((script) => script.status === 'rejected').sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+
+    host.innerHTML = `
+      <section class="card review-extra-card">
+        <div class="review-extra-head">
+          <h3>📝 Your notes <span class="review-extra-count">${activeNotes.length}</span></h3>
+          <button class="btn btn-ghost btn-sm" data-review-act="all-notes">Open Notes</button>
+        </div>
+        ${activeNotes.length ? `<div class="review-extra-list">${activeNotes.slice(0, 6).map((note) => `
+          <div class="review-note">
+            <p>${escapeHtml(note.text)}</p>
+            <div class="review-extra-row"><span>${escapeHtml(formatRelativeDate(note.created_at))}</span><button class="btn btn-accent btn-sm" data-review-act="note-to-idea" data-id="${escapeHtml(note.id)}">Turn into scripts</button></div>
+          </div>`).join('')}</div>${activeNotes.length > 6 ? `<p class="review-extra-more">+ ${activeNotes.length - 6} more in Notes</p>` : ''}`
+          : '<p class="review-extra-empty">No notes yet. Quick thoughts you jot down show up here while you review.</p>'}
+      </section>
+      <section class="card review-extra-card">
+        <div class="review-extra-head">
+          <h3>🗑️ Junked scripts <span class="review-extra-count">${junked.length}</span></h3>
+        </div>
+        ${junked.length ? `<div class="review-extra-list">${junked.map((script) => `
+          <details class="review-junk">
+            <summary><span class="review-junk-title">${escapeHtml(script.title || 'Untitled script')}</span><span class="review-junk-meta">${escapeHtml(script.format || '')}${script.updated_at ? ` · ${escapeHtml(formatRelativeDate(script.updated_at))}` : ''}</span></summary>
+            <div class="review-junk-body">
+              ${script.hook ? `<p><strong>Hook:</strong> ${escapeHtml(script.hook)}</p>` : ''}
+              <p>${escapeHtml(script.script || '')}</p>
+              ${script.cta ? `<p><strong>CTA:</strong> ${escapeHtml(script.cta)}</p>` : ''}
+              <div class="review-extra-row"><button class="btn btn-ghost btn-sm" data-review-act="junk-delete" data-id="${escapeHtml(script.id)}">Delete forever</button><button class="btn btn-secondary btn-sm" data-review-act="junk-restore" data-id="${escapeHtml(script.id)}">Back to review</button></div>
+            </div>
+          </details>`).join('')}</div>`
+          : '<p class="review-extra-empty">Scripts you reject land here, so you can look at them again or bring them back.</p>'}
+      </section>`;
+
+    host.querySelectorAll('[data-review-act]').forEach((btn) => btn.addEventListener('click', async (event) => {
+      const { reviewAct: act, id } = event.currentTarget.dataset;
+      if (act === 'all-notes') navigateTo('notes');
+      else if (act === 'note-to-idea') {
+        const note = activeNotes.find((item) => item.id === id);
+        if (note) openModal('insightCreate', { prefillTitle: note.text, noteId: note.id });
+      } else if (act === 'junk-restore') {
+        const script = junked.find((item) => item.id === id);
+        if (!script) return;
+        script.status = 'pending_review';
+        script.updated_at = new Date().toISOString();
+        await db.updateScript(script);
+        showToast('Back in your review deck.', 'success');
+        this.render(container, navigateTo, openModal);
+      } else if (act === 'junk-delete') {
+        if (!confirm('Delete this script for good? This cannot be undone.')) return;
+        await db.deleteScript(id);
+        showToast('Script deleted.', 'success');
+        this.renderExtras(container, navigateTo, openModal);
+      }
+    }));
+  },
+
   renderCurrentCard(container, navigateTo, openModal) {
     if (this.queue.length === 0 || this.currentIndex >= this.queue.length) {
       this.renderCompletionScreen(container, navigateTo);
+      this.renderExtras(container, navigateTo, openModal);
       return;
     }
 
@@ -131,6 +201,7 @@ export const ScriptReviewView = {
     `;
 
     container.innerHTML = html;
+    this.renderExtras(container, navigateTo, openModal);
 
     const acceptScript = async (reelType) => {
       // If was editing, capture latest changes first
@@ -174,7 +245,7 @@ export const ScriptReviewView = {
       script.updated_at = new Date().toISOString();
       await db.updateScript(script);
 
-      showToast('Script rejected and archived.', 'error');
+      showToast('Script junked. Find it under Junked scripts below.', 'info');
       this.isEditing = false;
       this.currentIndex++;
       this.renderCurrentCard(container, navigateTo, openModal);

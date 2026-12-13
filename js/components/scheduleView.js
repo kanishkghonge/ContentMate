@@ -6,7 +6,7 @@
 
 import { db } from '../db.js';
 import { getFormatById } from '../formats.js';
-import { recalculateFutureSchedule } from '../scheduler.js';
+import { recalculateFutureSchedule, getDailyCap, countPostsByDate } from '../scheduler.js';
 import { isEditServiceEnabled } from '../editService.js';
 import { formatDate, formatFullDate, formatDateForInput, showToast, escapeHtml, getSystemDate } from '../utils.js';
 
@@ -17,7 +17,7 @@ export const ScheduleView = {
     const profile = await db.getProfile();
     const enableFilming = profile.enableFilmingWorkflow === true;
     const enableTrialReels = profile.enableTrialReelWorkflow !== false;
-    const allReels = await db.getScheduledReels();
+    const allReels = (await db.getScheduledReels()).filter((reel) => reel.status !== 'archived');
     const todayStr = formatDateForInput(getSystemDate());
 
     // Map scheduled reels by date
@@ -47,7 +47,7 @@ export const ScheduleView = {
               Publishing Calendar
             </h2>
             <p style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-              New reels are evenly arranged from today onward. Pinned and filmed reels keep their dates.
+              New reels go into the next free day. Nothing you planned moves unless you tap Tidy schedule.
             </p>
           </div>
 
@@ -55,9 +55,9 @@ export const ScheduleView = {
             <button class="btn btn-primary btn-sm" id="btn-add-manual-script">
               + Add Your Own Script
             </button>
-            <button class="btn btn-secondary btn-sm" id="btn-recalculate-schedule">
+            <button class="btn btn-secondary btn-sm" id="btn-recalculate-schedule" title="Re-space unpinned posts evenly from today. Filmed, posted, pinned, main and hand-dated posts stay put.">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
-              <span>Reshuffle Unpinned</span>
+              <span>Tidy schedule</span>
             </button>
           </div>
         </div>
@@ -145,12 +145,12 @@ export const ScheduleView = {
 
     // Month Navigation
     document.getElementById('btn-prev-month')?.addEventListener('click', () => {
-      this.currentMonthDate.setMonth(this.currentMonthDate.getMonth() - 1);
+      this.currentMonthDate = new Date(year, month - 1, 1);
       ScheduleView.render(container, navigateTo, openModal);
     });
 
     document.getElementById('btn-next-month')?.addEventListener('click', () => {
-      this.currentMonthDate.setMonth(this.currentMonthDate.getMonth() + 1);
+      this.currentMonthDate = new Date(year, month + 1, 1);
       ScheduleView.render(container, navigateTo, openModal);
     });
 
@@ -161,7 +161,7 @@ export const ScheduleView = {
     // Auto Reshuffle Future
     document.getElementById('btn-recalculate-schedule')?.addEventListener('click', async () => {
       const res = await recalculateFutureSchedule();
-      showToast(`Reshuffled ${res.updatedCount} unpinned reels.`, 'success');
+      showToast(res.updatedCount ? `Tidied ${res.updatedCount} unpinned ${res.updatedCount === 1 ? 'post' : 'posts'}.` : 'Nothing to tidy: every post is pinned, filmed or hand-dated.', 'success');
       ScheduleView.render(container, navigateTo, openModal);
     });
 
@@ -201,12 +201,13 @@ export const ScheduleView = {
           showToast(reel.is_locked ? 'Unpin this date before moving the post.' : 'Posted items cannot be rescheduled.', 'info');
           return;
         }
-        const dailyLimit = profile.maxPostsPerDay || 1;
+        const dailyLimit = getDailyCap(profile);
         if ((reelsByDate[newDate] || []).length >= dailyLimit) {
           showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
           return;
         }
         reel.scheduled_date = newDate;
+        reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
@@ -420,7 +421,6 @@ export const ScheduleView = {
         reel.is_mirrored_trial = false;
         reel.variant = becomesTrial ? undefined : 'main';
         await db.saveScheduledReel(reel);
-        await recalculateFutureSchedule();
         showToast(becomesTrial ? 'Converted to a Trial Reel.' : 'Converted to a Main Reel.', 'success');
         modalOverlay.classList.add('hidden');
         ScheduleView.render(document.getElementById('view-container'), navigateTo, openModal);
@@ -466,14 +466,14 @@ export const ScheduleView = {
           return;
         }
         const profile = await db.getProfile();
-        const dailyLimit = profile.maxPostsPerDay || 1;
-        const allReels = await db.getScheduledReels();
-        const postsOnNewDate = allReels.filter((item) => item.id !== reel.id && item.scheduled_date === newDate);
-        if (postsOnNewDate.length >= dailyLimit) {
+        const dailyLimit = getDailyCap(profile);
+        const postsOnNewDate = countPostsByDate(await db.getScheduledReels(), new Set([reel.id]))[newDate] || 0;
+        if (postsOnNewDate >= dailyLimit) {
           showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
           return;
         }
         reel.scheduled_date = newDate;
+        reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);

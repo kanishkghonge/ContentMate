@@ -62,7 +62,7 @@ export const SettingsView = {
           <section class="card settings-card">
             ${cardHead('🗓️', 'Auto-schedule', 'New scripts reshuffle automatically. Pinned, filmed, posted, and main reels stay exactly where they are.')}
             <div class="form-group"><label class="form-label" for="setting-posting-days">Schedule on</label><select id="setting-posting-days" class="form-select"><option value="daily" ${!profile.postingDays || profile.postingDays.includes('Daily') ? 'selected' : ''}>Every calendar day</option><option value="weekdays" ${profile.postingDays?.join(',') === 'Mon,Tue,Wed,Thu,Fri' ? 'selected' : ''}>Weekdays only</option><option value="mwf" ${profile.postingDays?.join(',') === 'Mon,Wed,Fri' ? 'selected' : ''}>Monday, Wednesday & Friday</option></select></div>
-            <div class="form-group"><label class="form-label" for="setting-max-posts">Maximum posts per day</label><select id="setting-max-posts" class="form-select"><option value="1" ${profile.maxPostsPerDay === 1 ? 'selected' : ''}>1 post</option><option value="2" ${profile.maxPostsPerDay === 2 ? 'selected' : ''}>2 posts</option><option value="3" ${!profile.maxPostsPerDay || profile.maxPostsPerDay === 3 ? 'selected' : ''}>3 posts</option></select><p class="settings-helper">The scheduler spreads a batch evenly and only uses a third post when needed (for example, 7 reels becomes 2 / 3 / 2).</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-resprinkle-now">Reshuffle unpinned reels</button><button class="btn btn-primary btn-sm" id="btn-save-sprinkle-settings">Save</button></div>
+            <div class="form-group"><label class="form-label" for="setting-max-posts">Maximum posts per day</label><select id="setting-max-posts" class="form-select"><option value="1" ${profile.maxPostsPerDay === 1 ? 'selected' : ''}>1 post</option><option value="2" ${profile.maxPostsPerDay === 2 ? 'selected' : ''}>2 posts</option><option value="3" ${!profile.maxPostsPerDay || profile.maxPostsPerDay === 3 ? 'selected' : ''}>3 posts</option></select><p class="settings-helper">New reels take the next free day. Each week gets one post per day first; a second or third post on a day is used only when the week is full.</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-resprinkle-now">Tidy unpinned reels</button><button class="btn btn-primary btn-sm" id="btn-save-sprinkle-settings">Save</button></div>
           </section>
 
           <section class="card settings-card">
@@ -155,6 +155,12 @@ export const SettingsView = {
             </a>
           </section>
 
+          <section class="card settings-card">
+            ${cardHead('🌿', 'Content Mate Lite', 'Too much going on? Lite keeps just the essentials.')}
+            <p class="settings-helper">Lite is a calmer version: pick patient questions, answer them in your words, and your posts get scripted and scheduled. Same data, nothing is lost, and you can come back to Pro anytime.</p>
+            <div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-switch-lite">Switch to Lite</button></div>
+          </section>
+
           <section class="card settings-card developer-card">
             ${cardHead('⌘', 'Developer options', 'Testing tools are hidden by default so the regular workspace stays clean.')}
             <div class="settings-choice"><input type="checkbox" id="setting-dev-tools" ${devToolsEnabled ? 'checked' : ''}><div><label for="setting-dev-tools">Enable developer options for this session</label><p>Includes 3-day time travel and the Cardiology demo workspace.</p></div></div>
@@ -208,7 +214,7 @@ export const SettingsView = {
       showToast('Default writing instructions restored.', 'success');
     });
 
-    const saveSchedule = async (andRespace = false) => { const postingDayOptions = { daily: ['Daily'], weekdays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], mwf: ['Mon', 'Wed', 'Fri'] }; await saveProfile({ postingDays: postingDayOptions[document.getElementById('setting-posting-days').value], maxPostsPerDay: Number(document.getElementById('setting-max-posts').value), schedulerVersion: 2 }); const result = await recalculateFutureSchedule(); showToast(andRespace ? `Reshuffled ${result.updatedCount} unpinned reels.` : 'Schedule settings saved and reels reshuffled.', 'success'); };
+    const saveSchedule = async (andRespace = false) => { const postingDayOptions = { daily: ['Daily'], weekdays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], mwf: ['Mon', 'Wed', 'Fri'] }; await saveProfile({ postingDays: postingDayOptions[document.getElementById('setting-posting-days').value], maxPostsPerDay: Number(document.getElementById('setting-max-posts').value), schedulerVersion: 2 }); const result = await recalculateFutureSchedule(); showToast(andRespace ? `Tidied ${result.updatedCount} unpinned reels.` : 'Schedule settings saved and unpinned reels re-spaced.', 'success'); };
     document.getElementById('btn-save-sprinkle-settings')?.addEventListener('click', () => saveSchedule(false));
     document.getElementById('btn-resprinkle-now')?.addEventListener('click', () => saveSchedule(true));
     document.getElementById('setting-enable-filming')?.addEventListener('change', (event) => saveProfile({ enableFilmingWorkflow: event.target.checked }, event.target.checked ? 'Filming workflow enabled.' : 'Filming workflow disabled.'));
@@ -221,7 +227,6 @@ export const SettingsView = {
           for (const reel of mirrored) await db.deleteScheduledReel(reel.id);
         }
         await saveProfile({ enableMirroredTrialWorkflow: false }, 'Mirrored trials disabled.');
-        await recalculateFutureSchedule();
         return;
       }
 
@@ -229,11 +234,10 @@ export const SettingsView = {
       if (confirm('Also create mirrored versions of all eligible future trial reels?')) {
         const created = await mirrorFutureTrialReels();
         showToast(created ? `Created ${created} mirrored future trial${created === 1 ? '' : 's'}.` : 'No eligible future trial reels to mirror.', 'success');
-      } else {
-        await recalculateFutureSchedule();
       }
     });
     document.getElementById('setting-missed-post-mode')?.addEventListener('change', (event) => saveProfile({ missedPostRescheduleMode: event.target.value }, 'Missed-post preference saved.'));
+    document.getElementById('btn-switch-lite')?.addEventListener('click', () => window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'lite' } })));
     document.getElementById('btn-replay-tutorial')?.addEventListener('click', () => window.dispatchEvent(new Event('contentmate-replay-tutorial')));
     document.getElementById('btn-show-install-guide')?.addEventListener('click', () => window.dispatchEvent(new Event('contentmate-show-install-prompt')));
 

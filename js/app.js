@@ -27,6 +27,42 @@ import { resumeEditJobs } from './editService.js';
 import { LiteApp, submitOnboardingLead } from './lite.js';
 import { startClaudeBridge } from './claudeBridge.js';
 
+const PRO_UNLOCK_KEY = 'cm_pro_unlock';
+
+/**
+ * The "unleashing Pro" moment after switching from Lite. Resolves with what
+ * the doctor chose: 'tour', 'explore' or 'lite'.
+ */
+function showProUnlock() {
+  const features = ['Trial reels', 'Script review deck', 'Clinic notes', 'Script library', 'Performance feedback', 'IdeaMate', 'Cloud sync', 'Fine-grained schedule'];
+  const overlay = document.createElement('div');
+  overlay.className = 'pro-unlock';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-label', 'Content Mate Pro unlocked');
+  overlay.innerHTML = `
+    <div class="pro-unlock-rays" aria-hidden="true"></div>
+    <div class="pro-unlock-stage">
+      <div class="pro-unlock-orb" aria-hidden="true"><span class="pro-unlock-ring r1"></span><span class="pro-unlock-ring r2"></span><span class="pro-unlock-ring r3"></span><span class="pro-unlock-bolt">⚡</span></div>
+      <p class="pro-unlock-line l1">Nice!</p>
+      <h1 class="pro-unlock-line l2">Unleashing the full power of <span>Content Mate</span></h1>
+      <div class="pro-unlock-chips" aria-hidden="true">${features.map((f, i) => `<span style="--i:${i}">${f}</span>`).join('')}</div>
+      <p class="pro-unlock-line l3">Hope it doesn’t overwhelm you 😅 You can switch back to Lite anytime from Settings.</p>
+      <div class="pro-unlock-actions pro-unlock-line l4">
+        <button class="btn btn-primary btn-lg" data-unlock="tour">Show me around →</button>
+        <button class="btn btn-ghost" data-unlock="explore">I’ll explore myself</button>
+      </div>
+      <button class="pro-unlock-back pro-unlock-line l4" data-unlock="lite">Take me back to Lite</button>
+    </div>`;
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => overlay.classList.add('go'));
+  return new Promise((resolve) => {
+    overlay.querySelectorAll('[data-unlock]').forEach((btn) => btn.addEventListener('click', () => {
+      overlay.classList.add('leaving');
+      setTimeout(() => { overlay.remove(); resolve(btn.dataset.unlock); }, 450);
+    }));
+  });
+}
+
 class ContentOSApp {
   constructor() {
     this.currentView = 'dashboard';
@@ -60,8 +96,14 @@ class ContentOSApp {
     }
 
     const updatedProfile = await db.getProfile();
-    // Pro is the default. Lite is unlocked by typing LITE in Settings → Developer options.
-    this.mode = updatedProfile.appMode === 'lite' ? 'lite' : 'pro';
+    // New workspaces start in Lite. Workspaces set up in Pro before Lite
+    // existed (onboarded, no mode saved) stay in Pro.
+    if (updatedProfile.appMode === 'lite' || updatedProfile.appMode === 'pro') this.mode = updatedProfile.appMode;
+    else this.mode = updatedProfile.onboarded ? 'pro' : 'lite';
+    const unlockingPro = this.mode === 'pro' && localStorage.getItem(PRO_UNLOCK_KEY) === '1';
+    localStorage.removeItem(PRO_UNLOCK_KEY);
+    if (unlockingPro) this.proUnlock = showProUnlock();
+    document.documentElement.classList.remove('cm-unlocking');
     window.addEventListener('contentmate-set-mode', (event) => this.setMode(event.detail?.mode));
     const sideName = document.getElementById('sidebar-dr-name');
     if (sideName) sideName.textContent = updatedProfile.name || 'Doctor Workspace';
@@ -109,7 +151,13 @@ class ContentOSApp {
     const hash = window.location.hash.replace(/^#/, '');
     await this.navigateTo(hash || 'dashboard');
 
-    if (!updatedProfile.onboarded) {
+    if (unlockingPro) {
+      // Just switched from Lite: let the animation finish, then guide them.
+      const choice = await this.proUnlock;
+      if (!updatedProfile.onboarded) await this.startOnboarding();
+      else if (choice === 'tour') this.tutorial.start();
+      else if (choice === 'lite') this.setMode('lite');
+    } else if (!updatedProfile.onboarded) {
       await this.startOnboarding();
     } else {
       // Queued by the tutorial just before it reloaded the page.
@@ -182,6 +230,7 @@ class ContentOSApp {
     if (mode !== 'lite' && mode !== 'pro') return;
     const profile = await db.getProfile();
     await db.saveProfile({ ...profile, appMode: mode });
+    if (mode === 'pro') localStorage.setItem(PRO_UNLOCK_KEY, '1');
     history.replaceState(null, '', window.location.pathname + window.location.search);
     window.location.reload();
   }
@@ -688,6 +737,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const app = new ContentOSApp();
   app.init().catch((error) => {
     console.error('[Content Mate startup]', error);
+    document.documentElement.classList.remove('cm-unlocking');
     const container = document.getElementById('view-container');
     if (!container) return;
     container.innerHTML = `

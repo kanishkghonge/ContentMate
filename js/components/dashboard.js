@@ -416,6 +416,7 @@ export const DashboardView = {
         const reel = await db.getScheduledReel(id);
         if (!reel) return;
         reel.scheduled_date = newDate;
+        reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);

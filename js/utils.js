@@ -37,6 +37,9 @@ export function formatFullDate(dateString) {
 
 export function formatDateForInput(dateOrString) {
   if (!dateOrString) return '';
+  // "YYYY-MM-DD" is already a calendar date; parsing it would read it as UTC
+  // midnight and can shift it a day in timezones behind UTC.
+  if (typeof dateOrString === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrString)) return dateOrString;
   const d = new Date(dateOrString);
   if (isNaN(d.getTime())) return '';
 

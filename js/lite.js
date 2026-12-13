@@ -17,6 +17,7 @@ import { extractJSONObject } from './importer.js';
 import { getNextPostingDates } from './scheduler.js';
 import { isEditServiceEnabled, buildCaption } from './editService.js';
 import { showInstallPrompt } from './installPrompt.js';
+import { LiteTutorial } from './tutorial.js';
 import { uuidv4, escapeHtml, showToast, formatDateForInput, getSystemDate } from './utils.js';
 
 const LITE_TRIP_KEY = 'cm_lite_trip';
@@ -215,8 +216,14 @@ export function liteBuildPrompt(profile, ideas) {
   const length = LITE_LENGTHS.includes(profile.reelLength) ? profile.reelLength : '40s';
   const ideaLines = ideas.map((idea, index) => {
     const detail = [idea.description, idea.evidence].filter((text) => text && !/^Research priority/i.test(text)).join(' ');
-    return `${index + 1}. ${idea.title}${detail ? ` — ${detail}` : ''}`;
+    const answer = String(idea.answer || '').trim().replace(/\s*\n\s*/g, ' / ');
+    return `${index + 1}. ${idea.title}${detail ? ` — ${detail}` : ''}${answer ? `\n   Doctor's own answer: ${answer}` : ''}`;
   }).join('\n');
+  const answersNote = ideas.some((idea) => String(idea.answer || '').trim())
+    ? `\nTHE DOCTOR'S ANSWERS
+Where an idea has "Doctor's own answer", build that script around it. Keep the doctor's facts, advice, opinion and memorable phrases; your job is to shape it into a strong hook, a natural spoken script and a call to action. Do not contradict it or add medical claims it does not support. For ideas without an answer, use only general, well-established medical knowledge.
+`
+    : '';
 
   return `You are the social media intern for ${profile.name || 'a doctor'} (${profile.specialty || 'Medicine'}), who posts short videos (Instagram Reels) for ${String(profile.audience || 'Patients').toLowerCase()}.
 
@@ -229,7 +236,7 @@ DOCTOR SETTINGS
 
 IDEAS
 ${ideaLines}
-
+${answersNote}
 HOW TO WRITE EACH SCRIPT
 ${liteWritingInstructions(profile)}
 
@@ -327,7 +334,7 @@ async function liteSaveScripts(parsed, trip) {
     created.push(reel);
   }
 
-  const ideaIds = trip.ideas.map((idea) => idea.id);
+  const ideaIds = [...new Set(parsed.map((item) => item.idea?.id).filter(Boolean))];
   liteUpdateIdeas(ideaIds, (idea) => ({ status: 'used', usedAt: now, useCount: (idea.useCount || 0) + 1, useNote: 'Scripted in Content Mate Lite' }));
   return created.sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date));
 }
@@ -380,6 +387,12 @@ export const LiteApp = {
     }
     const hash = window.location.hash.replace(/^#/, '');
     await this.go(['home', 'ideas', 'calendar', 'write'].includes(hash) ? hash : 'home');
+    if (!profile.liteTutorialSeen && !liteGetTrip()) this.startTour();
+  },
+
+  startTour() {
+    this.tour = this.tour || new LiteTutorial(this.app, this);
+    this.tour.start();
   },
 
   shell(profile) {
@@ -447,12 +460,19 @@ export const LiteApp = {
     let html = `<section class="lite-hello"><h1>${liteGreeting(profile.name)}</h1><p>${summary}</p></section>`;
 
     if (trip) {
+      const n = trip.ideas.length;
+      const stage = trip.stage || 'send';
+      const card = stage === 'answer'
+        ? ['In progress', `Answer ${n} patient ${n === 1 ? 'question' : 'questions'}`, 'Add your take in a few words so the scripts sound like you.', 'Continue →']
+        : stage === 'review'
+          ? ['Ready to check', `${(trip.parsed || []).length} scripts are waiting for you`, 'Read them over, edit anything, then I’ll schedule them.', 'Check scripts →']
+          : ['Waiting on ChatGPT', `${n} ${n === 1 ? 'script is' : 'scripts are'} being written`, 'Once ChatGPT finishes, copy its reply and bring it back here.', 'Paste ChatGPT’s reply'];
       html += `
         <section class="lite-card lite-card-waiting">
-          <div class="lite-card-kicker">Waiting on ChatGPT</div>
-          <h2>${trip.ideas.length} ${trip.ideas.length === 1 ? 'script is' : 'scripts are'} being written</h2>
-          <p>Once ChatGPT finishes, copy its reply and bring it back here. I’ll schedule everything for you.</p>
-          <div class="lite-actions"><button class="lite-btn lite-btn-primary" data-act="resume-trip">Paste ChatGPT’s reply</button></div>
+          <div class="lite-card-kicker">${card[0]}</div>
+          <h2>${escapeHtml(card[1])}</h2>
+          <p>${card[2]}</p>
+          <div class="lite-actions"><button class="lite-btn lite-btn-primary" data-act="resume-trip">${card[3]}</button></div>
         </section>`;
     }
 
@@ -620,6 +640,7 @@ export const LiteApp = {
         <button class="lite-btn lite-btn-primary" id="lite-write">Write ${this.selected.length} ${this.selected.length === 1 ? 'script' : 'scripts'} →</button>
       </div>`;
 
+    main.querySelector('.lite-ideas')?.setAttribute('id', 'lite-ideas-first');
     const rerender = () => this.renderIdeas(main, profile);
     main.querySelector('#lite-add-idea').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -668,7 +689,7 @@ export const LiteApp = {
     const ideas = this.selected.map((id) => all.find((idea) => idea.id === id)).filter(Boolean)
       .map((idea) => ({ id: idea.id, title: idea.title, description: idea.description || '', evidence: idea.evidence || '', category: idea.category || '', subcategory: idea.subcategory || '' }));
     if (!ideas.length) return;
-    liteSaveTrip({ ideas, prompt: liteBuildPrompt(profile, ideas), createdAt: new Date().toISOString(), sentAt: null });
+    liteSaveTrip({ ideas: ideas.map((idea) => ({ ...idea, answer: '' })), stage: 'answer', prompt: '', promptEdited: false, createdAt: new Date().toISOString(), sentAt: null });
     this.selected = [];
     this.pinned = [];
     this.pickedBanner = false;
@@ -680,15 +701,24 @@ export const LiteApp = {
   renderWrite(main, profile) {
     const trip = liteGetTrip();
     if (!trip) { this.go('ideas'); return; }
+    const stage = trip.stage || (trip.parsed ? 'review' : 'send');
+    if (stage === 'answer') { this.renderAnswers(main, profile, trip); return; }
+    if (stage === 'review') { this.renderReview(main, profile, trip); return; }
+    if (!trip.prompt) {
+      trip.prompt = liteBuildPrompt(profile, trip.ideas);
+      liteSaveTrip(trip);
+    }
     const sent = Boolean(trip.sentAt);
     const n = trip.ideas.length;
+    const answered = trip.ideas.filter((idea) => String(idea.answer || '').trim()).length;
 
     main.innerHTML = `
       <div class="lite-page lite-page-write">
         <button class="lite-back" id="lite-trip-cancel">← Cancel</button>
+        <div class="lite-progress" aria-label="Step 2 of 3"><span class="done"></span><span class="on"></span><span></span></div>
         <section class="lite-hello">
           <h1>Let’s get ${n} ${n === 1 ? 'script' : 'scripts'} written</h1>
-          <p>I’ve written the instructions. ChatGPT (free is fine) does the writing. You just carry them over and back.</p>
+          <p>I’ve turned ${answered ? `your ${answered === 1 ? 'answer' : 'answers'}` : 'the questions'} into instructions. ChatGPT (free is fine) does the writing. You just carry them over and back.</p>
         </section>
         <ol class="lite-steps">
           <li class="lite-step ${sent ? 'done' : 'current'}">
@@ -696,9 +726,15 @@ export const LiteApp = {
             <div class="lite-step-body">
               <h3>Send to ChatGPT</h3>
               <p>I’ll copy the instructions and open ChatGPT. Paste them in the message box and press send.</p>
-              <details class="lite-details"><summary>${n} ${n === 1 ? 'idea' : 'ideas'} included</summary><ul>${trip.ideas.map((idea) => `<li>${escapeHtml(idea.title)}</li>`).join('')}</ul></details>
+              <details class="lite-details"><summary>${n} ${n === 1 ? 'question' : 'questions'} included${answered ? ` · ${answered} with your answer` : ''}</summary><ul>${trip.ideas.map((idea) => `<li>${escapeHtml(idea.title)}${String(idea.answer || '').trim() ? ' <span class="lite-ans-tag">your answer</span>' : ''}</li>`).join('')}</ul></details>
+              <details class="lite-details lite-prompt-box" id="lite-prompt-box">
+                <summary>See or edit the prompt${trip.promptEdited ? ' · edited' : ''}</summary>
+                <textarea id="lite-prompt-edit" class="lite-textarea lite-prompt-text" rows="12" spellcheck="false">${escapeHtml(trip.prompt)}</textarea>
+                <div class="lite-prompt-tools"><span id="lite-prompt-saved" class="lite-muted">Changes save automatically.</span><button class="lite-link" id="lite-prompt-reset" ${trip.promptEdited ? '' : 'hidden'}>Undo my edits</button></div>
+              </details>
               <div class="lite-actions">
                 <button class="lite-btn ${sent ? 'lite-btn-secondary' : 'lite-btn-primary'}" id="lite-send">${sent ? 'Copy & open again' : 'Copy & open ChatGPT ↗'}</button>
+                <button class="lite-btn lite-btn-ghost" id="lite-edit-answers">← Change my answers</button>
               </div>
             </div>
           </li>
@@ -714,7 +750,7 @@ export const LiteApp = {
           </li>
           <li class="lite-step">
             <div class="lite-step-num">3</div>
-            <div class="lite-step-body"><h3>I schedule everything</h3><p>Scripts and captions land on your calendar automatically.</p></div>
+            <div class="lite-step-body"><h3>Check, then I schedule</h3><p>You read the scripts and change anything you like. Then they land on your calendar.</p></div>
           </li>
         </ol>
       </div>`;
@@ -724,7 +760,9 @@ export const LiteApp = {
       try {
         const parsed = liteParseReply(text, trip);
         errorBox.classList.add('hidden');
-        this.finishTrip(main, parsed, trip);
+        const next = { ...liteGetTrip(), parsed, stage: 'review' };
+        liteSaveTrip(next);
+        this.renderReview(main, profile, next);
       } catch (error) {
         const fix = 'Please send the complete JSON again in one code block.';
         errorBox.innerHTML = `<strong>Hmm, that didn’t work.</strong> ${escapeHtml(error.message)}<button class="lite-btn lite-btn-ghost lite-btn-sm" id="lite-copy-fix">Copy a message for ChatGPT</button>`;
@@ -733,15 +771,35 @@ export const LiteApp = {
       }
     };
 
-    main.querySelector('#lite-trip-cancel').addEventListener('click', () => {
-      if (!confirm('Cancel these scripts? Your ideas stay in the idea list.')) return;
-      liteSaveTrip(null);
-      this.go('ideas');
+    main.querySelector('#lite-trip-cancel').addEventListener('click', () => this.cancelTrip());
+    const promptArea = main.querySelector('#lite-prompt-edit');
+    let promptTimer = null;
+    promptArea.addEventListener('input', () => {
+      clearTimeout(promptTimer);
+      promptTimer = setTimeout(() => {
+        liteSaveTrip({ ...liteGetTrip(), prompt: promptArea.value, promptEdited: true });
+        main.querySelector('#lite-prompt-saved').textContent = 'Saved. ChatGPT gets your version.';
+        main.querySelector('#lite-prompt-reset').hidden = false;
+      }, 300);
+    });
+    main.querySelector('#lite-prompt-reset').addEventListener('click', () => {
+      const latest = liteGetTrip();
+      liteSaveTrip({ ...latest, prompt: liteBuildPrompt(profile, latest.ideas), promptEdited: false });
+      this.renderWrite(main, profile);
+      main.querySelector('#lite-prompt-box')?.setAttribute('open', '');
+    });
+    main.querySelector('#lite-edit-answers').addEventListener('click', () => {
+      const latest = liteGetTrip();
+      if (latest.promptEdited && !confirm('Going back rebuilds the prompt from your answers, so your prompt edits will be replaced. Continue?')) return;
+      liteSaveTrip({ ...latest, stage: 'answer' });
+      this.renderWrite(main, profile);
     });
     main.querySelector('#lite-send').addEventListener('click', async () => {
-      await liteCopy(trip.prompt, 'Instructions copied. Paste them into ChatGPT and send.');
+      clearTimeout(promptTimer);
+      const latest = { ...liteGetTrip(), prompt: promptArea.value };
+      await liteCopy(latest.prompt, 'Instructions copied. Paste them into ChatGPT and send.');
       window.open('https://chatgpt.com/', '_blank', 'noopener');
-      liteSaveTrip({ ...trip, sentAt: new Date().toISOString() });
+      liteSaveTrip({ ...latest, sentAt: new Date().toISOString() });
       setTimeout(() => this.renderWrite(main, profile), 400);
     });
     main.querySelector('#lite-paste-btn').addEventListener('click', async () => {
@@ -759,6 +817,147 @@ export const LiteApp = {
     area.addEventListener('input', () => { if (area.value.trim().endsWith('}') || area.value.trim().endsWith('```')) tryImport(area.value); });
   },
 
+  cancelTrip() {
+    if (!confirm('Cancel these scripts? Your ideas stay in the idea list.')) return;
+    liteSaveTrip(null);
+    this.go('ideas');
+  },
+
+  /* Step 1: the doctor answers each patient question in their own words. */
+  renderAnswers(main, profile, trip) {
+    const n = trip.ideas.length;
+    main.innerHTML = `
+      <div class="lite-page lite-page-write">
+        <button class="lite-back" id="lite-trip-cancel">← Cancel</button>
+        <div class="lite-progress" aria-label="Step 1 of 3"><span class="on"></span><span></span><span></span></div>
+        <section class="lite-hello">
+          <h1>How would you answer ${n === 1 ? 'this' : 'these'}?</h1>
+          <p>Write it the way you’d say it to a patient: a few lines or bullet points is plenty. I’ll shape it into a script that sounds like you. Leave one blank and I’ll handle it.</p>
+        </section>
+        <div class="lite-answers">
+          ${trip.ideas.map((idea, i) => `
+            <section class="lite-card lite-answer" style="animation-delay:${i * 70}ms">
+              <div class="lite-card-kicker">Question ${i + 1} of ${n}</div>
+              <h2>${escapeHtml(idea.title)}</h2>
+              ${idea.description && !/^Research priority/i.test(idea.description) ? `<p class="lite-answer-hint">${escapeHtml(idea.description)}</p>` : ''}
+              <textarea class="lite-textarea" data-answer="${i}" rows="4" placeholder="e.g. Most of the time it’s… I tell my patients to… See a doctor straight away if…">${escapeHtml(idea.answer || '')}</textarea>
+            </section>`).join('')}
+        </div>
+        <div class="lite-actions lite-actions-center">
+          <button class="lite-btn lite-btn-primary lite-btn-lg" id="lite-answers-done">Make my ChatGPT prompt →</button>
+        </div>
+        <p class="lite-footnote">Your answers save as you type.</p>
+      </div>`;
+
+    const save = () => {
+      const latest = liteGetTrip() || trip;
+      main.querySelectorAll('[data-answer]').forEach((area) => {
+        const idea = latest.ideas[Number(area.dataset.answer)];
+        if (idea) idea.answer = area.value;
+      });
+      liteSaveTrip(latest);
+      return latest;
+    };
+    let timer = null;
+    main.querySelectorAll('[data-answer]').forEach((area) => area.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(save, 300); }));
+    main.querySelector('#lite-trip-cancel').addEventListener('click', () => this.cancelTrip());
+    main.querySelector('#lite-answers-done').addEventListener('click', () => {
+      clearTimeout(timer);
+      const latest = save();
+      liteSaveTrip({ ...latest, stage: 'send', prompt: liteBuildPrompt(profile, latest.ideas), promptEdited: false });
+      window.scrollTo(0, 0);
+      this.renderWrite(main, profile);
+    });
+  },
+
+  /* Step 3: read and edit every script before anything is scheduled. */
+  renderReview(main, profile, trip) {
+    const parsed = trip.parsed || [];
+    const editing = this.reviewEditing ?? null;
+    const n = parsed.length;
+
+    const view = (item, i) => `
+      <section class="lite-card lite-review-card" data-card="${i}">
+        <div class="lite-card-kicker">Script ${i + 1} of ${n}<span class="lite-chip">${escapeHtml(item.format || 'Reel')}</span></div>
+        <h2>${escapeHtml(item.title)}</h2>
+        <div class="lite-script">${item.hook ? `<p class="lite-script-hook">${liteFormatScript(item.hook)}</p>` : ''}<p>${liteFormatScript(item.script)}</p>${item.cta ? `<p class="lite-script-cta">${liteFormatScript(item.cta)}</p>` : ''}</div>
+        ${item.caption ? `<details class="lite-details"><summary>Caption</summary><div class="lite-caption">${escapeHtml(item.caption).replace(/\n/g, '<br>')}</div></details>` : ''}
+        <div class="lite-actions">
+          <button class="lite-btn lite-btn-secondary" data-edit="${i}">✎ Edit</button>
+          <button class="lite-btn lite-btn-ghost" data-drop="${i}">Don’t use this one</button>
+        </div>
+      </section>`;
+    const form = (item, i) => `
+      <section class="lite-card lite-review-card editing" data-card="${i}">
+        <div class="lite-card-kicker">Editing script ${i + 1}</div>
+        <label class="lite-label" for="lr-title">Title</label><input id="lr-title" class="lite-input" value="${escapeHtml(item.title)}">
+        <label class="lite-label" for="lr-hook">Opening line</label><textarea id="lr-hook" class="lite-textarea" rows="2">${escapeHtml(item.hook)}</textarea>
+        <label class="lite-label" for="lr-body">Script</label><textarea id="lr-body" class="lite-textarea" rows="9">${escapeHtml(item.script)}</textarea>
+        <label class="lite-label" for="lr-cta">Closing line</label><textarea id="lr-cta" class="lite-textarea" rows="2">${escapeHtml(item.cta)}</textarea>
+        <label class="lite-label" for="lr-caption">Caption</label><textarea id="lr-caption" class="lite-textarea" rows="4">${escapeHtml(item.caption)}</textarea>
+        <div class="lite-actions"><button class="lite-btn lite-btn-ghost" id="lr-cancel">Cancel</button><button class="lite-btn lite-btn-primary" id="lr-save">Save changes</button></div>
+      </section>`;
+
+    main.innerHTML = `
+      <div class="lite-page lite-page-write">
+        <button class="lite-back" id="lite-review-back">← Paste a different reply</button>
+        <div class="lite-progress" aria-label="Step 3 of 3"><span class="done"></span><span class="done"></span><span class="on"></span></div>
+        <section class="lite-hello">
+          <h1>${n ? `Your ${n} ${n === 1 ? 'script is' : 'scripts are'} here` : 'No scripts left'}</h1>
+          <p>${n ? 'Read them over and tap <strong>Edit</strong> to change anything. Nothing is scheduled until you say so.' : 'You removed every script. Paste a different reply, or cancel.'}</p>
+        </section>
+        ${parsed.map((item, i) => (i === editing ? form(item, i) : view(item, i))).join('')}
+        <div class="lite-actions lite-actions-center">
+          ${n ? `<button class="lite-btn lite-btn-primary lite-btn-lg" id="lite-schedule" ${editing !== null ? 'disabled' : ''}>Looks good, schedule ${n === 1 ? 'it' : 'them'} →</button>` : '<button class="lite-btn lite-btn-secondary" id="lite-review-cancel">Cancel these scripts</button>'}
+        </div>
+        ${editing !== null ? '<p class="lite-footnote">Save or cancel your edit first.</p>' : ''}
+      </div>`;
+
+    const rerender = () => this.renderReview(main, profile, liteGetTrip());
+    const update = (fn) => { const latest = liteGetTrip(); fn(latest.parsed); liteSaveTrip(latest); };
+
+    main.querySelector('#lite-review-back').addEventListener('click', () => {
+      if (!confirm('Go back and paste a different reply? Edits to these scripts will be lost.')) return;
+      this.reviewEditing = null;
+      liteSaveTrip({ ...liteGetTrip(), parsed: null, stage: 'send' });
+      this.renderWrite(main, profile);
+    });
+    main.querySelector('#lite-review-cancel')?.addEventListener('click', () => this.cancelTrip());
+    main.querySelectorAll('[data-edit]').forEach((btn) => btn.addEventListener('click', () => {
+      this.reviewEditing = Number(btn.dataset.edit);
+      rerender();
+      main.querySelector(`[data-card="${this.reviewEditing}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }));
+    main.querySelectorAll('[data-drop]').forEach((btn) => btn.addEventListener('click', () => {
+      const i = Number(btn.dataset.drop);
+      update((list) => list.splice(i, 1));
+      showToast('Removed. That idea stays in your list for next time.', 'info');
+      rerender();
+    }));
+    main.querySelector('#lr-cancel')?.addEventListener('click', () => { this.reviewEditing = null; rerender(); });
+    main.querySelector('#lr-save')?.addEventListener('click', () => {
+      const i = this.reviewEditing;
+      update((list) => {
+        Object.assign(list[i], {
+          title: main.querySelector('#lr-title').value.trim() || list[i].title,
+          hook: main.querySelector('#lr-hook').value.trim(),
+          script: main.querySelector('#lr-body').value.trim(),
+          cta: main.querySelector('#lr-cta').value.trim(),
+          caption: main.querySelector('#lr-caption').value.trim()
+        });
+      });
+      this.reviewEditing = null;
+      showToast('Saved.', 'success');
+      rerender();
+    });
+    main.querySelector('#lite-schedule')?.addEventListener('click', (event) => {
+      event.currentTarget.disabled = true;
+      const latest = liteGetTrip();
+      this.reviewEditing = null;
+      this.finishTrip(main, latest.parsed, latest);
+    });
+  },
+
   async finishTrip(main, parsed, trip) {
     const created = await liteSaveScripts(parsed, trip);
     liteSaveTrip(null);
@@ -767,7 +966,7 @@ export const LiteApp = {
       <div class="lite-page lite-page-done">
         <div class="lite-burst" aria-hidden="true">✨</div>
         <h1>Done! ${created.length} ${created.length === 1 ? 'post is' : 'posts are'} scheduled.</h1>
-        <p>Scripts and captions are ready. I’ll show you what to film on the day.${missing > 0 ? ` (${missing} ${missing === 1 ? 'idea was' : 'ideas were'} missing from ChatGPT’s reply. Pick ${missing === 1 ? 'it' : 'them'} again anytime.)` : ''}</p>
+        <p>Scripts and captions are ready. I’ll show you what to film on the day.${missing > 0 ? ` (${missing} ${missing === 1 ? 'idea wasn’t' : 'ideas weren’t'} scripted this time. ${missing === 1 ? 'It stays' : 'They stay'} in your idea list.)` : ''}</p>
         <div class="lite-list lite-list-reveal">${created.map((reel, index) => this.rowHtml(reel).replace('class="lite-row"', `class="lite-row" style="animation-delay:${index * 90}ms"`)).join('')}</div>
         <div class="lite-actions lite-actions-center">
           <button class="lite-btn lite-btn-secondary" id="lite-done-cal">See calendar</button>
@@ -929,10 +1128,10 @@ export const LiteApp = {
             <select id="lst-length" class="lite-input">${LITE_LENGTHS.map((l) => `<option ${l === (LITE_LENGTHS.includes(profile.reelLength) ? profile.reelLength : '40s') ? 'selected' : ''}>${l}</option>`).join('')}</select>
             <div class="lite-actions"><button class="lite-btn lite-btn-primary" type="submit">Save</button></div>
             <div class="lite-sheet-block lite-pro-box">
-              <div><strong>Want every feature?</strong><p>Pro adds trial reels, performance checks, notes, a script library, cloud sync and fine-grained controls. Your posts and ideas come with you.</p></div>
-              <button type="button" class="lite-btn lite-btn-secondary" id="lst-pro">Switch to Pro</button>
+              <div><strong>Want more features?</strong><p>Pro adds trial reels, card-by-card script review, notes, a script library, cloud sync and fine-grained controls. It’s free too. Your posts and ideas come with you, and you can switch back anytime.</p></div>
+              <button type="button" class="lite-btn lite-btn-secondary" id="lst-pro">Check out Pro ⚡</button>
             </div>
-            <div class="lite-sheet-more"><button type="button" class="lite-link" id="lst-install">Add to home screen</button><button type="button" class="lite-link" id="lst-backup">Download a backup</button></div>
+            <div class="lite-sheet-more"><button type="button" class="lite-link" id="lst-tour">Replay the tour</button><button type="button" class="lite-link" id="lst-install">Add to home screen</button><button type="button" class="lite-link" id="lst-backup">Download a backup</button></div>
           </form>`;
         let per = freq.perWeek;
         body.querySelectorAll('[data-per]').forEach((btn) => btn.addEventListener('click', () => {
@@ -956,6 +1155,7 @@ export const LiteApp = {
           this.go(this.tab);
         });
         body.querySelector('#lst-pro').addEventListener('click', () => window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'pro' } })));
+        body.querySelector('#lst-tour').addEventListener('click', () => { close(); this.startTour(); });
         body.querySelector('#lst-install').addEventListener('click', () => { close(); window.dispatchEvent(new CustomEvent('contentmate-show-install-prompt')); });
         body.querySelector('#lst-backup').addEventListener('click', async () => {
           const data = await db.exportFullDatabase();
@@ -1008,11 +1208,8 @@ export const LiteApp = {
         draft.language = box.querySelector('#lob-language').value;
         stepTwo();
       });
-      box.querySelector('#lob-pro').addEventListener('click', async () => {
-        const latest = await db.getProfile();
-        await db.saveProfile({ ...latest, appMode: 'pro' });
-        window.location.hash = '';
-        window.location.reload();
+      box.querySelector('#lob-pro').addEventListener('click', () => {
+        window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'pro' } }));
       });
     };
 
@@ -1058,6 +1255,7 @@ export const LiteApp = {
       this.pinned = [...this.selected];
       this.pickedBanner = true;
       await this.go('ideas');
+      setTimeout(() => this.startTour(), 500);
     };
 
     stepOne();

@@ -15384,6 +15384,9 @@ function formatFullDate(dateString) {
 
 function formatDateForInput(dateOrString) {
   if (!dateOrString) return '';
+  // "YYYY-MM-DD" is already a calendar date; parsing it would read it as UTC
+  // midnight and can shift it a day in timezones behind UTC.
+  if (typeof dateOrString === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrString)) return dateOrString;
   const d = new Date(dateOrString);
   if (isNaN(d.getTime())) return '';
 
@@ -21657,7 +21660,8 @@ const DEFAULT_IDEAS = [
 /**
  * Content OS for Doctors — Intelligent Auto-Scheduler
  * Balances content formats and medical topics across calendar days.
- * Randomly orders an incoming queue and evenly fills the next calendar days.
+ * New reels go into the next free slot; nothing already planned moves unless
+ * the doctor asks to tidy the schedule.
  */
 
 
@@ -21690,103 +21694,69 @@ function getNextPostingDates(startDate, count, postingDays = ['Mon', 'Wed', 'Fri
   return dates;
 }
 
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function isPostingDay(date, postingDays) {
+  if (!postingDays || postingDays.length === 0 || postingDays.includes('Daily')) return true;
+  return postingDays.includes(DAY_NAMES[date.getDay()]);
+}
+
+/** The doctor's daily post limit (1-3). Every scheduling path uses this one rule. */
+function getDailyCap(profile) {
+  return Math.min(3, Math.max(1, Number(profile?.maxPostsPerDay) || 3));
+}
+
+/** Posts already on each date, ignoring archived reels and any ids in `skipIds`. */
+function countPostsByDate(reels, skipIds = new Set()) {
+  const counts = {};
+  reels.forEach((reel) => {
+    if (!reel.scheduled_date || reel.status === 'archived' || skipIds.has(reel.id)) return;
+    counts[reel.scheduled_date] = (counts[reel.scheduled_date] || 0) + 1;
+  });
+  return counts;
+}
+
+function startOfDay(date) {
+  const d = new Date(date);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+function shiftDate(dateStr, days) {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const date = y ? new Date(y, m - 1, d) : startOfDay(getSystemDate());
+  date.setDate(date.getDate() + days);
+  return date;
+}
+
 /**
- * Returns every available posting slot inside a real calendar-day window.
- * This differs from getNextPostingDates(): a 14-day window means 14 calendar
- * days, not 14 Mon/Wed/Fri occurrences.
+ * Picks `count` free posting slots from `startDate`, one week at a time:
+ * every posting day in a week gets one post before any day gets a second,
+ * and no day goes past the daily cap. Existing posts in `counts` are
+ * respected. Returns dates in calendar order.
  */
-function getPostingSlotsInWindow(startDate, windowDays, postingDays, maxPostsPerDay, existingCounts = {}) {
+function pickPostingSlots(startDate, count, postingDays, cap, counts = {}) {
   const slots = [];
-  const current = new Date(startDate);
-  current.setHours(0, 0, 0, 0);
-  const end = new Date(addDays(current, Math.max(0, windowDays - 1)));
-  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const allowAllDays = !postingDays || postingDays.length === 0 || postingDays.includes('Daily');
-
-  while (current <= end) {
-    const dateStr = formatDateForInput(current);
-    if (allowAllDays || postingDays.includes(dayNames[current.getDay()])) {
-      const available = Math.max(0, maxPostsPerDay - (existingCounts[dateStr] || 0));
-      for (let slot = 0; slot < available; slot++) slots.push(dateStr);
+  const taken = { ...counts };
+  const start = startOfDay(startDate);
+  for (let week = 0; slots.length < count && week < 260; week++) {
+    const days = [];
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(start);
+      d.setDate(start.getDate() + week * 7 + i);
+      if (isPostingDay(d, postingDays)) days.push(formatDateForInput(d));
     }
-    current.setDate(current.getDate() + 1);
-  }
-  return slots;
-}
-
-function shuffle(items) {
-  const shuffled = [...items];
-  for (let i = shuffled.length - 1; i > 0; i--) {
-    const swapIndex = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[i]];
-  }
-  return shuffled;
-}
-
-/**
- * Builds consecutive eligible-day slots for a batch. It uses the fewest days
- * allowed by the daily cap, then spreads the batch as evenly as possible. For
- * example, seven reels with a cap of three becomes 2 / 3 / 2.
- */
-function getBalancedBatchSlots(startDate, itemCount, postingDays, maxPostsPerDay, existingCounts = {}) {
-  if (itemCount <= 0) return [];
-
-  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const allowAllDays = !postingDays || postingDays.length === 0 || postingDays.includes('Daily');
-  const candidateDays = [];
-  const current = new Date(startDate);
-  current.setHours(0, 0, 0, 0);
-
-  // Gather eligible days until their remaining capacity can hold the batch.
-  let capacity = 0;
-  for (let safety = 0; capacity < itemCount && safety < 365; safety++) {
-    const date = formatDateForInput(current);
-    if (allowAllDays || postingDays.includes(dayNames[current.getDay()])) {
-      const available = Math.max(0, maxPostsPerDay - (existingCounts[date] || 0));
-      if (available > 0) {
-        candidateDays.push({ date, available });
-        capacity += available;
+    for (let level = 1; level <= cap && slots.length < count; level++) {
+      for (const date of days) {
+        if (slots.length >= count) break;
+        if ((taken[date] || 0) < level) {
+          taken[date] = (taken[date] || 0) + 1;
+          slots.push(date);
+        }
       }
     }
-    current.setDate(current.getDate() + 1);
   }
-
-  const dayCount = candidateDays.length;
-  const plannedCounts = Array(dayCount).fill(Math.floor(itemCount / dayCount));
-  let extras = itemCount % dayCount;
-  // Add extras from the centre outwards so a seven-reel batch is 2 / 3 / 2.
-  const centre = Math.floor(dayCount / 2);
-  const extraOrder = [centre];
-  for (let offset = 1; extraOrder.length < dayCount; offset++) {
-    if (centre - offset >= 0) extraOrder.push(centre - offset);
-    if (centre + offset < dayCount) extraOrder.push(centre + offset);
-  }
-  for (const index of extraOrder) {
-    if (extras-- <= 0) break;
-    plannedCounts[index]++;
-  }
-
-  let remaining = itemCount;
-  const assignedCounts = plannedCounts.map((planned, index) => {
-    const count = Math.min(planned, candidateDays[index].available);
-    remaining -= count;
-    return count;
-  });
-  // A pinned/filmed item can leave fewer open spaces on a particular day;
-  // place any overflow in the nearest later available calendar slots.
-  for (let index = 0; remaining > 0 && index < candidateDays.length; index++) {
-    const extraCapacity = candidateDays[index].available - assignedCounts[index];
-    const count = Math.min(extraCapacity, remaining);
-    assignedCounts[index] += count;
-    remaining -= count;
-  }
-
-  const slots = [];
-  candidateDays.forEach(({ date }, index) => {
-    for (let slot = 0; slot < assignedCounts[index]; slot++) slots.push(date);
-  });
-
-  return slots;
+  return slots.sort();
 }
 
 /**
@@ -21834,161 +21804,104 @@ function balanceContentQueue(items) {
   return balanced;
 }
 
+/** Reels the scheduler must never move on its own. */
+function isFrozenReel(reel, todayStr) {
+  if (['posted', 'archived', 'winner'].includes(reel.status)) return true;
+  if (reel.status === 'filmed' || reel.is_filmed) return true;
+  if (reel.is_locked === true || reel.is_main_reel === true) return true;
+  if (reel.edit_job) return true;
+  // A date the doctor picked by hand stays put unless it has already passed.
+  return reel.date_set_by_user === true && reel.scheduled_date >= todayStr;
+}
+
 /**
- * Core batch auto-scheduler.
- * - Preserves posted, filmed, pinned, and main reels.
- * - Reorders every other reel into an even, compact run beginning today.
- * - Enforces max posts per day limit.
+ * "Tidy schedule": re-spaces every movable reel (unposted, unfilmed, unpinned,
+ * not a main reel, not hand-dated) into an even run from today. Order is kept
+ * (earliest first) apart from nudging formats/topics apart, so pressing it
+ * twice gives the same calendar. Nothing calls this automatically except the
+ * schedule settings and the demo workspace.
  */
 async function recalculateFutureSchedule() {
   const profile = await db.getProfile();
   const allReels = await db.getScheduledReels();
   const todayStr = formatDateForInput(getSystemDate());
-
-  const maxPostsPerDay = Math.min(3, Math.max(1, Number(profile.maxPostsPerDay) || 3));
+  const cap = getDailyCap(profile);
   const postingDays = profile.postingDays || ['Daily'];
 
-  // 1. Separate FROZEN reels from MUTABLE reels
-  // Frozen: already posted, filmed, pinned, or a main reel. Past scheduled
-  // items remain mutable so a new batch also catches up missed work.
-  const frozenReels = allReels.filter((reel) => {
-    const isPosted = ['posted', 'archived', 'winner'].includes(reel.status);
-    const isFilmed = reel.status === 'filmed' || reel.is_filmed;
-    const isLocked = reel.is_locked === true;
-    const isMainReel = reel.is_main_reel === true;
+  const frozenReels = allReels.filter((reel) => isFrozenReel(reel, todayStr));
+  const frozenIds = new Set(frozenReels.map((reel) => reel.id));
+  const mutableReels = allReels.filter((reel) => !frozenIds.has(reel.id));
+  if (mutableReels.length === 0) return { updatedCount: 0, totalReels: allReels.length };
 
-    return isPosted || isFilmed || isLocked || isMainReel;
-  });
+  const counts = countPostsByDate(frozenReels.filter((reel) => reel.scheduled_date >= todayStr));
+  const ordered = [...mutableReels].sort((a, b) => String(a.scheduled_date || '').localeCompare(String(b.scheduled_date || '')) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
+  const queue = balanceContentQueue(ordered);
+  const dates = pickPostingSlots(getSystemDate(), queue.length, postingDays, cap, counts);
 
-  // Count how many frozen posts exist on each date
-  const postsCountByDate = {};
-  frozenReels.forEach((r) => {
-    if (r.scheduled_date) {
-      postsCountByDate[r.scheduled_date] = (postsCountByDate[r.scheduled_date] || 0) + 1;
+  // Keep a reel and its mirrored trial at least two slots apart when possible.
+  const lastSlot = new Map();
+  queue.forEach((reel, idx) => {
+    const key = reel.parent_trial_reel_id || reel.id;
+    const previous = lastSlot.get(key);
+    if (previous !== undefined && idx - previous < 2) {
+      const swapIdx = Math.min(queue.length - 1, previous + 2);
+      if (swapIdx > idx) [dates[idx], dates[swapIdx]] = [dates[swapIdx], dates[idx]];
     }
+    lastSlot.set(key, idx);
   });
 
-  // Mutable reels: every unposted, unpinned, unfilmed non-main reel.
-  const mutableReels = allReels.filter((reel) => {
-    return !frozenReels.some((f) => f.id === reel.id);
-  });
-
-  if (mutableReels.length === 0) {
-    return { updatedCount: 0, totalReels: allReels.length };
-  }
-
-  // 2. Randomize each new batch, then interleave formats/topics where possible.
-  const balancedQueue = balanceContentQueue(shuffle(mutableReels));
-  const totalPosts = balancedQueue.length;
-
-  // 3. Fill the next eligible calendar days as evenly as possible.
-  const assignedDates = getBalancedBatchSlots(
-    getSystemDate(), totalPosts, postingDays, maxPostsPerDay, postsCountByDate
-  );
-
-  // Keep variants of the same script apart. A mirrored trial should have time
-  // to gather an independent audience, so reserve at least one other posting
-  // slot between it and its parent whenever the queue has room.
-  const lastVariantSlot = new Map();
-  balancedQueue.forEach((reel, idx) => {
-    const key = reel.script_id || reel.insight_id;
-    if (!key) return;
-    const previousIdx = lastVariantSlot.get(key);
-    if (previousIdx !== undefined && idx - previousIdx < 2) {
-      const swapIdx = Math.min(totalPosts - 1, previousIdx + 2);
-      if (swapIdx > idx) {
-        [assignedDates[idx], assignedDates[swapIdx]] = [assignedDates[swapIdx], assignedDates[idx]];
-      }
-    }
-    lastVariantSlot.set(key, idx);
-  });
-
-  // 4. Assign calculated dates to the balanced queue
-  const updatedReels = balancedQueue.map((reel, idx) => {
-    return {
-      ...reel,
-      scheduled_date: assignedDates[idx] || reel.scheduled_date || todayStr,
-      updated_at: new Date().toISOString()
-    };
-  });
-
-  // 5. Save back to IndexedDB
-  await db.saveScheduledReels([...frozenReels, ...updatedReels]);
-
-  return {
-    updatedCount: updatedReels.length,
-    totalReels: frozenReels.length + updatedReels.length
-  };
+  const now = new Date().toISOString();
+  const changed = queue
+    .map((reel, idx) => ({ ...reel, scheduled_date: dates[idx] || reel.scheduled_date || todayStr, date_set_by_user: false, updated_at: now }));
+  await db.saveScheduledReels(changed);
+  return { updatedCount: changed.length, totalReels: allReels.length };
 }
 
 /**
- * Moves only missed, ready-to-post trial reels into the next available slots.
- * Existing future plans stay where they are, so catching up never reshuffles
- * content the doctor has already planned or filmed.
+ * Moves missed, unfilmed posts into the next free slots. Everything else on
+ * the calendar stays exactly where it is.
  */
 async function rescheduleMissedPosts() {
   const profile = await db.getProfile();
   const allReels = await db.getScheduledReels();
   const todayStr = formatDateForInput(getSystemDate());
-  const maxPostsPerDay = Math.min(3, Math.max(1, Number(profile.maxPostsPerDay) || 3));
+  const cap = getDailyCap(profile);
   const postingDays = profile.postingDays || ['Daily'];
 
-  const missedReels = allReels.filter((reel) => {
-    const isMissed = reel.scheduled_date < todayStr && reel.status === 'scheduled';
-    const isFilmed = reel.status === 'filmed' || reel.is_filmed;
-    return isMissed && !reel.is_locked && !reel.is_main_reel && !isFilmed;
-  });
+  const missedReels = allReels
+    .filter((reel) => reel.scheduled_date && reel.scheduled_date < todayStr && reel.status === 'scheduled' && !reel.is_filmed && !reel.is_locked)
+    .sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date));
+  if (missedReels.length === 0) return { rescheduledCount: 0, totalMissed: 0 };
 
-  if (missedReels.length === 0) {
-    return { rescheduledCount: 0, totalMissed: 0 };
-  }
+  const missedIds = new Set(missedReels.map((reel) => reel.id));
+  const counts = countPostsByDate(allReels.filter((reel) => reel.scheduled_date >= todayStr), missedIds);
+  const slots = pickPostingSlots(getSystemDate(), missedReels.length, postingDays, cap, counts);
+  const now = new Date().toISOString();
+  const moved = missedReels.map((reel, index) => ({ ...reel, scheduled_date: slots[index] || todayStr, date_set_by_user: false, updated_at: now, rescheduled_at: now }));
+  await db.saveScheduledReels(moved);
+  return { rescheduledCount: moved.length, totalMissed: missedReels.length };
+}
 
-  const fixedReels = allReels.filter((reel) => !missedReels.some((missed) => missed.id === reel.id));
-  const postsCountByDate = {};
-  fixedReels.forEach((reel) => {
-    if (reel.scheduled_date >= todayStr) {
-      postsCountByDate[reel.scheduled_date] = (postsCountByDate[reel.scheduled_date] || 0) + 1;
-    }
-  });
-
-  const candidateSlots = [];
-  const rawDates = getNextPostingDates(getSystemDate(), 365, postingDays);
-  for (const dateStr of rawDates) {
-    const openSlots = Math.max(0, maxPostsPerDay - (postsCountByDate[dateStr] || 0));
-    for (let slot = 0; slot < openSlots; slot++) candidateSlots.push(dateStr);
-    if (candidateSlots.length >= missedReels.length) break;
-  }
-
-  const rescheduledReels = balanceContentQueue(missedReels).map((reel, index) => {
-    const newDate = candidateSlots[index];
-    if (!newDate) return reel;
-    return {
-      ...reel,
-      scheduled_date: newDate,
-      updated_at: new Date().toISOString(),
-      rescheduled_at: new Date().toISOString()
-    };
-  });
-
-  await db.saveScheduledReels([...fixedReels, ...rescheduledReels]);
-  return { rescheduledCount: Math.min(candidateSlots.length, missedReels.length), totalMissed: missedReels.length };
+/** Next free slot for one new reel, on or after `fromDate`. */
+async function nextFreeSlot(fromDate, extraCounts = {}) {
+  const [profile, reels] = await Promise.all([db.getProfile(), db.getScheduledReels()]);
+  const counts = countPostsByDate(reels);
+  Object.entries(extraCounts).forEach(([date, n]) => { counts[date] = (counts[date] || 0) + n; });
+  return pickPostingSlots(fromDate, 1, profile.postingDays || ['Daily'], getDailyCap(profile), counts)[0];
 }
 
 /**
- * Creates a Trial Reel from an accepted script and reshuffles the eligible queue.
+ * Puts an accepted script on the calendar in the next free slot. Nothing
+ * already on the calendar moves.
  */
 async function scheduleAcceptedScript(script, reelType = 'trial') {
   const profile = await db.getProfile();
   const existingReels = await db.getScheduledReels();
-  const duplicate = existingReels.find((r) => r.script_id === script.id);
-
-  if (duplicate) {
-    return duplicate;
-  }
-
-  const todayStr = formatDateForInput(getSystemDate());
+  const duplicate = existingReels.find((r) => r.script_id === script.id && r.status !== 'archived');
+  if (duplicate) return duplicate;
 
   const now = new Date().toISOString();
+  const date = await nextFreeSlot(getSystemDate());
   const newReel = {
     id: uuidv4(),
     script_id: script.id,
@@ -21999,7 +21912,7 @@ async function scheduleAcceptedScript(script, reelType = 'trial') {
     script: script.script,
     cta: script.cta,
     estimated_duration: script.estimated_duration || '45s',
-    scheduled_date: todayStr, // Will be uniformly positioned by recalculateFutureSchedule
+    scheduled_date: date,
     status: 'scheduled',
     is_locked: false,
     is_main_reel: reelType === 'main',
@@ -22009,25 +21922,23 @@ async function scheduleAcceptedScript(script, reelType = 'trial') {
   };
 
   const reelsToSave = [newReel];
-  // A mirrored trial is deliberately a separate reel (and remains editable),
-  // allowing the same insight to be tested with a different cut/packaging.
+  // A mirrored trial is a separate reel, placed a couple of days after its
+  // parent so it can reach a fresh audience.
   if (reelType === 'trial' && profile.enableMirroredTrialWorkflow === true && profile.enableTrialReelWorkflow !== false) {
+    const mirrorDate = await nextFreeSlot(shiftDate(date, 2), { [date]: 1 });
     reelsToSave.push({
       ...newReel,
       id: uuidv4(),
       title: `🔁 [Mirrored Trial] ${script.title}`,
+      scheduled_date: mirrorDate,
       variant: 'mirrored_trial',
       is_mirrored_trial: true,
       mirror_edit_required: true,
-      parent_trial_reel_id: newReel.id,
-      created_at: now,
-      updated_at: now
+      parent_trial_reel_id: newReel.id
     });
   }
 
   await db.saveScheduledReels(reelsToSave);
-  await recalculateFutureSchedule();
-
   return newReel;
 }
 
@@ -22035,42 +21946,48 @@ async function mirrorFutureTrialReels() {
   const [profile, reels] = await Promise.all([db.getProfile(), db.getScheduledReels()]);
   const today = formatDateForInput(getSystemDate());
   const now = new Date().toISOString();
+  const cap = getDailyCap(profile);
+  const postingDays = profile.postingDays || ['Daily'];
+  const counts = countPostsByDate(reels);
+  const mirrored = new Set(reels.filter((reel) => reel.is_mirrored_trial).map((reel) => reel.parent_trial_reel_id));
   const mirrors = reels.filter((reel) => (
-    reel.is_trial_reel && !reel.is_mirrored_trial && !reel.is_main_reel &&
+    reel.is_trial_reel && !reel.is_mirrored_trial && !reel.is_main_reel && !mirrored.has(reel.id) &&
     reel.status === 'scheduled' && !reel.is_filmed && !reel.is_locked &&
     reel.scheduled_date >= today
-  )).map((reel) => ({
-    ...reel,
-    id: uuidv4(),
-    title: `🔁 [Mirrored Trial] ${reel.title}`,
-    variant: 'mirrored_trial',
-    is_mirrored_trial: true,
-    mirror_edit_required: true,
-    parent_trial_reel_id: reel.id,
-    created_at: now,
-    updated_at: now
-  }));
-  if (mirrors.length) {
-    await db.saveScheduledReels(mirrors);
-    await recalculateFutureSchedule();
-  }
+  )).map((reel) => {
+    const date = pickPostingSlots(shiftDate(reel.scheduled_date, 2), 1, postingDays, cap, counts)[0];
+    counts[date] = (counts[date] || 0) + 1;
+    return {
+      ...reel,
+      id: uuidv4(),
+      title: `🔁 [Mirrored Trial] ${reel.title}`,
+      scheduled_date: date,
+      variant: 'mirrored_trial',
+      is_mirrored_trial: true,
+      mirror_edit_required: true,
+      parent_trial_reel_id: reel.id,
+      created_at: now,
+      updated_at: now
+    };
+  });
+  if (mirrors.length) await db.saveScheduledReels(mirrors);
   return mirrors.length;
 }
 
 /**
- * Adds a hand-written script straight to the publishing calendar. Manual
- * entries start unpinned, like every other reel, so the schedule remains
- * flexible until the user explicitly pins a date.
+ * Adds a hand-written script on the exact date the doctor chose. The date is
+ * remembered as hand-picked, so tidying the schedule leaves it alone.
  */
 async function scheduleManualScript({ title, script, scheduledDate, cta = '' }) {
   const profile = await db.getProfile();
   const existingReels = await db.getScheduledReels();
-  const maxPostsPerDay = Math.min(3, Math.max(1, Number(profile.maxPostsPerDay) || 3));
-  const postsOnDate = existingReels.filter((reel) => reel.scheduled_date === scheduledDate);
-  if (postsOnDate.length >= maxPostsPerDay) {
-    throw new Error(`This day already has the ${maxPostsPerDay}-post limit. Choose another date.`);
+  const cap = getDailyCap(profile);
+  const postsOnDate = countPostsByDate(existingReels)[scheduledDate] || 0;
+  if (postsOnDate >= cap) {
+    throw new Error(`This day already has the ${cap}-post limit. Choose another date.`);
   }
 
+  const now = new Date().toISOString();
   const newReel = {
     id: uuidv4(),
     script_id: null,
@@ -22083,29 +22000,29 @@ async function scheduleManualScript({ title, script, scheduledDate, cta = '' }) 
     cta,
     estimated_duration: '',
     scheduled_date: scheduledDate,
+    date_set_by_user: true,
     status: 'scheduled',
     is_locked: false,
     is_main_reel: false,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString()
+    created_at: now,
+    updated_at: now
   };
 
   await db.saveScheduledReel(newReel);
-  await recalculateFutureSchedule();
   return newReel;
 }
 
 /**
- * Promotes a tested Trial Reel to a permanent Main Reel.
+ * Promotes a tested Trial Reel to a permanent Main Reel, placed in the first
+ * free slot three or more days out. Nothing else moves.
  */
 async function promoteToMainReel(trialReelId) {
   const reel = await db.getScheduledReel(trialReelId);
   if (!reel) throw new Error('Reel not found');
 
-  const profile = await db.getProfile();
-  const nextDates = getNextPostingDates(getSystemDate(), 8, profile.postingDays || ['Mon', 'Wed', 'Fri']);
-  // Place Main Reel 5-7 days out into prime slot
-  const mainReelDate = nextDates[2] || nextDates[0];
+  const today = formatDateForInput(getSystemDate());
+  const mainReelDate = await nextFreeSlot(shiftDate(today, 3));
+  const now = new Date().toISOString();
 
   const mainReel = {
     id: uuidv4(),
@@ -22122,19 +22039,16 @@ async function promoteToMainReel(trialReelId) {
     status: 'scheduled',
     is_locked: false,
     is_main_reel: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString()
+    created_at: now,
+    updated_at: now
   };
 
-  // Mark original trial reel as winner
   reel.status = 'winner';
   reel.promoted_to_main_reel_id = mainReel.id;
   reel.is_main_reel_winner = true;
+  reel.updated_at = now;
 
-  await db.saveScheduledReel(reel);
-  await db.saveScheduledReel(mainReel);
-  await recalculateFutureSchedule();
-
+  await db.saveScheduledReels([reel, mainReel]);
   return mainReel;
 }
 
@@ -23666,6 +23580,7 @@ const DashboardView = {
         const reel = await db.getScheduledReel(id);
         if (!reel) return;
         reel.scheduled_date = newDate;
+        reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
@@ -24760,9 +24675,79 @@ const ScriptReviewView = {
     this.renderCurrentCard(container, navigateTo, openModal);
   },
 
+  /**
+   * Under the deck: the doctor's notes and the scripts they junked, so
+   * nothing they wrote or rejected is lost from view.
+   */
+  async renderExtras(container, navigateTo, openModal) {
+    const host = document.createElement('div');
+    host.className = 'review-extras';
+    host.id = 'review-extras';
+    container.querySelector('#review-extras')?.remove();
+    container.appendChild(host);
+
+    const [notes, scripts] = await Promise.all([db.getNotes(), db.getScripts()]);
+    if (!host.isConnected) return;
+    const activeNotes = notes.filter((note) => !note.is_archived).sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    const junked = scripts.filter((script) => script.status === 'rejected').sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+
+    host.innerHTML = `
+      <section class="card review-extra-card">
+        <div class="review-extra-head">
+          <h3>📝 Your notes <span class="review-extra-count">${activeNotes.length}</span></h3>
+          <button class="btn btn-ghost btn-sm" data-review-act="all-notes">Open Notes</button>
+        </div>
+        ${activeNotes.length ? `<div class="review-extra-list">${activeNotes.slice(0, 6).map((note) => `
+          <div class="review-note">
+            <p>${escapeHtml(note.text)}</p>
+            <div class="review-extra-row"><span>${escapeHtml(formatRelativeDate(note.created_at))}</span><button class="btn btn-accent btn-sm" data-review-act="note-to-idea" data-id="${escapeHtml(note.id)}">Turn into scripts</button></div>
+          </div>`).join('')}</div>${activeNotes.length > 6 ? `<p class="review-extra-more">+ ${activeNotes.length - 6} more in Notes</p>` : ''}`
+          : '<p class="review-extra-empty">No notes yet. Quick thoughts you jot down show up here while you review.</p>'}
+      </section>
+      <section class="card review-extra-card">
+        <div class="review-extra-head">
+          <h3>🗑️ Junked scripts <span class="review-extra-count">${junked.length}</span></h3>
+        </div>
+        ${junked.length ? `<div class="review-extra-list">${junked.map((script) => `
+          <details class="review-junk">
+            <summary><span class="review-junk-title">${escapeHtml(script.title || 'Untitled script')}</span><span class="review-junk-meta">${escapeHtml(script.format || '')}${script.updated_at ? ` · ${escapeHtml(formatRelativeDate(script.updated_at))}` : ''}</span></summary>
+            <div class="review-junk-body">
+              ${script.hook ? `<p><strong>Hook:</strong> ${escapeHtml(script.hook)}</p>` : ''}
+              <p>${escapeHtml(script.script || '')}</p>
+              ${script.cta ? `<p><strong>CTA:</strong> ${escapeHtml(script.cta)}</p>` : ''}
+              <div class="review-extra-row"><button class="btn btn-ghost btn-sm" data-review-act="junk-delete" data-id="${escapeHtml(script.id)}">Delete forever</button><button class="btn btn-secondary btn-sm" data-review-act="junk-restore" data-id="${escapeHtml(script.id)}">Back to review</button></div>
+            </div>
+          </details>`).join('')}</div>`
+          : '<p class="review-extra-empty">Scripts you reject land here, so you can look at them again or bring them back.</p>'}
+      </section>`;
+
+    host.querySelectorAll('[data-review-act]').forEach((btn) => btn.addEventListener('click', async (event) => {
+      const { reviewAct: act, id } = event.currentTarget.dataset;
+      if (act === 'all-notes') navigateTo('notes');
+      else if (act === 'note-to-idea') {
+        const note = activeNotes.find((item) => item.id === id);
+        if (note) openModal('insightCreate', { prefillTitle: note.text, noteId: note.id });
+      } else if (act === 'junk-restore') {
+        const script = junked.find((item) => item.id === id);
+        if (!script) return;
+        script.status = 'pending_review';
+        script.updated_at = new Date().toISOString();
+        await db.updateScript(script);
+        showToast('Back in your review deck.', 'success');
+        this.render(container, navigateTo, openModal);
+      } else if (act === 'junk-delete') {
+        if (!confirm('Delete this script for good? This cannot be undone.')) return;
+        await db.deleteScript(id);
+        showToast('Script deleted.', 'success');
+        this.renderExtras(container, navigateTo, openModal);
+      }
+    }));
+  },
+
   renderCurrentCard(container, navigateTo, openModal) {
     if (this.queue.length === 0 || this.currentIndex >= this.queue.length) {
       this.renderCompletionScreen(container, navigateTo);
+      this.renderExtras(container, navigateTo, openModal);
       return;
     }
 
@@ -24864,6 +24849,7 @@ const ScriptReviewView = {
     `;
 
     container.innerHTML = html;
+    this.renderExtras(container, navigateTo, openModal);
 
     const acceptScript = async (reelType) => {
       // If was editing, capture latest changes first
@@ -24907,7 +24893,7 @@ const ScriptReviewView = {
       script.updated_at = new Date().toISOString();
       await db.updateScript(script);
 
-      showToast('Script rejected and archived.', 'error');
+      showToast('Script junked. Find it under Junked scripts below.', 'info');
       this.isEditing = false;
       this.currentIndex++;
       this.renderCurrentCard(container, navigateTo, openModal);
@@ -24989,7 +24975,7 @@ const ScheduleView = {
     const profile = await db.getProfile();
     const enableFilming = profile.enableFilmingWorkflow === true;
     const enableTrialReels = profile.enableTrialReelWorkflow !== false;
-    const allReels = await db.getScheduledReels();
+    const allReels = (await db.getScheduledReels()).filter((reel) => reel.status !== 'archived');
     const todayStr = formatDateForInput(getSystemDate());
 
     // Map scheduled reels by date
@@ -25019,7 +25005,7 @@ const ScheduleView = {
               Publishing Calendar
             </h2>
             <p style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-              New reels are evenly arranged from today onward. Pinned and filmed reels keep their dates.
+              New reels go into the next free day. Nothing you planned moves unless you tap Tidy schedule.
             </p>
           </div>
 
@@ -25027,9 +25013,9 @@ const ScheduleView = {
             <button class="btn btn-primary btn-sm" id="btn-add-manual-script">
               + Add Your Own Script
             </button>
-            <button class="btn btn-secondary btn-sm" id="btn-recalculate-schedule">
+            <button class="btn btn-secondary btn-sm" id="btn-recalculate-schedule" title="Re-space unpinned posts evenly from today. Filmed, posted, pinned, main and hand-dated posts stay put.">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
-              <span>Reshuffle Unpinned</span>
+              <span>Tidy schedule</span>
             </button>
           </div>
         </div>
@@ -25117,12 +25103,12 @@ const ScheduleView = {
 
     // Month Navigation
     document.getElementById('btn-prev-month')?.addEventListener('click', () => {
-      this.currentMonthDate.setMonth(this.currentMonthDate.getMonth() - 1);
+      this.currentMonthDate = new Date(year, month - 1, 1);
       ScheduleView.render(container, navigateTo, openModal);
     });
 
     document.getElementById('btn-next-month')?.addEventListener('click', () => {
-      this.currentMonthDate.setMonth(this.currentMonthDate.getMonth() + 1);
+      this.currentMonthDate = new Date(year, month + 1, 1);
       ScheduleView.render(container, navigateTo, openModal);
     });
 
@@ -25133,7 +25119,7 @@ const ScheduleView = {
     // Auto Reshuffle Future
     document.getElementById('btn-recalculate-schedule')?.addEventListener('click', async () => {
       const res = await recalculateFutureSchedule();
-      showToast(`Reshuffled ${res.updatedCount} unpinned reels.`, 'success');
+      showToast(res.updatedCount ? `Tidied ${res.updatedCount} unpinned ${res.updatedCount === 1 ? 'post' : 'posts'}.` : 'Nothing to tidy: every post is pinned, filmed or hand-dated.', 'success');
       ScheduleView.render(container, navigateTo, openModal);
     });
 
@@ -25173,12 +25159,13 @@ const ScheduleView = {
           showToast(reel.is_locked ? 'Unpin this date before moving the post.' : 'Posted items cannot be rescheduled.', 'info');
           return;
         }
-        const dailyLimit = profile.maxPostsPerDay || 1;
+        const dailyLimit = getDailyCap(profile);
         if ((reelsByDate[newDate] || []).length >= dailyLimit) {
           showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
           return;
         }
         reel.scheduled_date = newDate;
+        reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
@@ -25392,7 +25379,6 @@ const ScheduleView = {
         reel.is_mirrored_trial = false;
         reel.variant = becomesTrial ? undefined : 'main';
         await db.saveScheduledReel(reel);
-        await recalculateFutureSchedule();
         showToast(becomesTrial ? 'Converted to a Trial Reel.' : 'Converted to a Main Reel.', 'success');
         modalOverlay.classList.add('hidden');
         ScheduleView.render(document.getElementById('view-container'), navigateTo, openModal);
@@ -25438,14 +25424,14 @@ const ScheduleView = {
           return;
         }
         const profile = await db.getProfile();
-        const dailyLimit = profile.maxPostsPerDay || 1;
-        const allReels = await db.getScheduledReels();
-        const postsOnNewDate = allReels.filter((item) => item.id !== reel.id && item.scheduled_date === newDate);
-        if (postsOnNewDate.length >= dailyLimit) {
+        const dailyLimit = getDailyCap(profile);
+        const postsOnNewDate = countPostsByDate(await db.getScheduledReels(), new Set([reel.id]))[newDate] || 0;
+        if (postsOnNewDate >= dailyLimit) {
           showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
           return;
         }
         reel.scheduled_date = newDate;
+        reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
@@ -26309,7 +26295,7 @@ const SettingsView = {
           <section class="card settings-card">
             ${cardHead('🗓️', 'Auto-schedule', 'New scripts reshuffle automatically. Pinned, filmed, posted, and main reels stay exactly where they are.')}
             <div class="form-group"><label class="form-label" for="setting-posting-days">Schedule on</label><select id="setting-posting-days" class="form-select"><option value="daily" ${!profile.postingDays || profile.postingDays.includes('Daily') ? 'selected' : ''}>Every calendar day</option><option value="weekdays" ${profile.postingDays?.join(',') === 'Mon,Tue,Wed,Thu,Fri' ? 'selected' : ''}>Weekdays only</option><option value="mwf" ${profile.postingDays?.join(',') === 'Mon,Wed,Fri' ? 'selected' : ''}>Monday, Wednesday & Friday</option></select></div>
-            <div class="form-group"><label class="form-label" for="setting-max-posts">Maximum posts per day</label><select id="setting-max-posts" class="form-select"><option value="1" ${profile.maxPostsPerDay === 1 ? 'selected' : ''}>1 post</option><option value="2" ${profile.maxPostsPerDay === 2 ? 'selected' : ''}>2 posts</option><option value="3" ${!profile.maxPostsPerDay || profile.maxPostsPerDay === 3 ? 'selected' : ''}>3 posts</option></select><p class="settings-helper">The scheduler spreads a batch evenly and only uses a third post when needed (for example, 7 reels becomes 2 / 3 / 2).</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-resprinkle-now">Reshuffle unpinned reels</button><button class="btn btn-primary btn-sm" id="btn-save-sprinkle-settings">Save</button></div>
+            <div class="form-group"><label class="form-label" for="setting-max-posts">Maximum posts per day</label><select id="setting-max-posts" class="form-select"><option value="1" ${profile.maxPostsPerDay === 1 ? 'selected' : ''}>1 post</option><option value="2" ${profile.maxPostsPerDay === 2 ? 'selected' : ''}>2 posts</option><option value="3" ${!profile.maxPostsPerDay || profile.maxPostsPerDay === 3 ? 'selected' : ''}>3 posts</option></select><p class="settings-helper">New reels take the next free day. Each week gets one post per day first; a second or third post on a day is used only when the week is full.</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-resprinkle-now">Tidy unpinned reels</button><button class="btn btn-primary btn-sm" id="btn-save-sprinkle-settings">Save</button></div>
           </section>
 
           <section class="card settings-card">
@@ -26402,6 +26388,12 @@ const SettingsView = {
             </a>
           </section>
 
+          <section class="card settings-card">
+            ${cardHead('🌿', 'Content Mate Lite', 'Too much going on? Lite keeps just the essentials.')}
+            <p class="settings-helper">Lite is a calmer version: pick patient questions, answer them in your words, and your posts get scripted and scheduled. Same data, nothing is lost, and you can come back to Pro anytime.</p>
+            <div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-switch-lite">Switch to Lite</button></div>
+          </section>
+
           <section class="card settings-card developer-card">
             ${cardHead('⌘', 'Developer options', 'Testing tools are hidden by default so the regular workspace stays clean.')}
             <div class="settings-choice"><input type="checkbox" id="setting-dev-tools" ${devToolsEnabled ? 'checked' : ''}><div><label for="setting-dev-tools">Enable developer options for this session</label><p>Includes 3-day time travel and the Cardiology demo workspace.</p></div></div>
@@ -26455,7 +26447,7 @@ const SettingsView = {
       showToast('Default writing instructions restored.', 'success');
     });
 
-    const saveSchedule = async (andRespace = false) => { const postingDayOptions = { daily: ['Daily'], weekdays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], mwf: ['Mon', 'Wed', 'Fri'] }; await saveProfile({ postingDays: postingDayOptions[document.getElementById('setting-posting-days').value], maxPostsPerDay: Number(document.getElementById('setting-max-posts').value), schedulerVersion: 2 }); const result = await recalculateFutureSchedule(); showToast(andRespace ? `Reshuffled ${result.updatedCount} unpinned reels.` : 'Schedule settings saved and reels reshuffled.', 'success'); };
+    const saveSchedule = async (andRespace = false) => { const postingDayOptions = { daily: ['Daily'], weekdays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], mwf: ['Mon', 'Wed', 'Fri'] }; await saveProfile({ postingDays: postingDayOptions[document.getElementById('setting-posting-days').value], maxPostsPerDay: Number(document.getElementById('setting-max-posts').value), schedulerVersion: 2 }); const result = await recalculateFutureSchedule(); showToast(andRespace ? `Tidied ${result.updatedCount} unpinned reels.` : 'Schedule settings saved and unpinned reels re-spaced.', 'success'); };
     document.getElementById('btn-save-sprinkle-settings')?.addEventListener('click', () => saveSchedule(false));
     document.getElementById('btn-resprinkle-now')?.addEventListener('click', () => saveSchedule(true));
     document.getElementById('setting-enable-filming')?.addEventListener('change', (event) => saveProfile({ enableFilmingWorkflow: event.target.checked }, event.target.checked ? 'Filming workflow enabled.' : 'Filming workflow disabled.'));
@@ -26468,7 +26460,6 @@ const SettingsView = {
           for (const reel of mirrored) await db.deleteScheduledReel(reel.id);
         }
         await saveProfile({ enableMirroredTrialWorkflow: false }, 'Mirrored trials disabled.');
-        await recalculateFutureSchedule();
         return;
       }
 
@@ -26476,11 +26467,10 @@ const SettingsView = {
       if (confirm('Also create mirrored versions of all eligible future trial reels?')) {
         const created = await mirrorFutureTrialReels();
         showToast(created ? `Created ${created} mirrored future trial${created === 1 ? '' : 's'}.` : 'No eligible future trial reels to mirror.', 'success');
-      } else {
-        await recalculateFutureSchedule();
       }
     });
     document.getElementById('setting-missed-post-mode')?.addEventListener('change', (event) => saveProfile({ missedPostRescheduleMode: event.target.value }, 'Missed-post preference saved.'));
+    document.getElementById('btn-switch-lite')?.addEventListener('click', () => window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'lite' } })));
     document.getElementById('btn-replay-tutorial')?.addEventListener('click', () => window.dispatchEvent(new Event('contentmate-replay-tutorial')));
     document.getElementById('btn-show-install-guide')?.addEventListener('click', () => window.dispatchEvent(new Event('contentmate-show-install-prompt')));
 
@@ -27662,6 +27652,124 @@ class IdeaMateTutorial extends WorkflowTutorial {
   }
 }
 
+/**
+ * Content Mate Lite tour: five short stops on the real Lite screens, ending
+ * with an invitation to try Pro. It never creates scripts or ideas.
+ */
+class LiteTutorial extends WorkflowTutorial {
+  constructor(app, lite) {
+    super(app);
+    this.lite = lite;
+    this.totalSteps = 6;
+    this.exitMessage = 'Exit the tour? You can replay it anytime from your settings (tap your initials).';
+  }
+
+  async start() {
+    if (this.lite.tab !== 'ideas') await this.lite.go('ideas');
+    await this.waitForElement('.lite-ideas');
+    this.mount();
+    this.next();
+  }
+
+  async finish(skipped = false, { openPro = false } = {}) {
+    const profile = await db.getProfile();
+    await db.saveProfile({ ...profile, liteTutorialSeen: true });
+    this.completed = true;
+    this.cleanup();
+    if (openPro) {
+      window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'pro' } }));
+      return;
+    }
+    showToast(skipped ? 'Tour closed. Replay it from your settings anytime.' : 'You’re all set. Pick a few ideas to start!', 'success');
+  }
+
+  /** The first selector that is actually on screen (desktop and phone use different tab bars). */
+  visible(...selectors) {
+    return selectors.find((selector) => [...document.querySelectorAll(selector)].some((node) => node.offsetParent !== null)) || selectors[0];
+  }
+
+  next() {
+    const eyebrow = 'How Lite works';
+    switch (this.step) {
+      case 0:
+        this.show({
+          eyebrow,
+          title: 'Hi! I’m your content intern.',
+          body: 'Posting regularly takes about 5 minutes a week with me. Here’s the whole routine:',
+          diagram: `<ol class="lite-tour-flow">
+            <li><span>1</span>Pick patient questions</li>
+            <li><span>2</span>Answer them in your words</li>
+            <li><span>3</span>ChatGPT writes, you check</li>
+            <li><span>4</span>I schedule. You film.</li></ol>`,
+          primary: 'Show me',
+          onPrimary: () => { this.card.classList.remove('tutorial-centered'); this.step++; this.next(); },
+          back: false,
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      case 1:
+        this.show({
+          eyebrow,
+          title: 'Real questions your patients ask',
+          body: 'I already picked a few for this week. Tap one to select or unselect it. Tap <strong>×</strong> to swap one you don’t like.',
+          target: '#lite-ideas-first',
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 2:
+        this.show({
+          eyebrow,
+          title: 'Then tap Write',
+          body: 'You’ll jot down how <em>you</em> would answer each question, a few lines is plenty. I turn that into a ChatGPT prompt you can read and edit, and you check every script before it’s scheduled.',
+          target: this.visible('#lite-write', '.lite-add'),
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 3:
+        this.show({
+          eyebrow,
+          title: 'Your calendar fills itself',
+          body: 'Scripts and captions land on your posting days automatically. Missed a day? I quietly move it to the next free one.',
+          target: this.visible('.lite-tab[data-tab="calendar"]', '.lite-tab-d[data-tab="calendar"]'),
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 4:
+        this.show({
+          eyebrow,
+          title: 'Home tells you what to film today',
+          body: 'Open the app, see today’s script, film it, tap done. Your settings (language, how often you post, video length) live behind your initials.',
+          target: this.visible('.lite-tab[data-tab="home"]', '.lite-tab-d[data-tab="home"]'),
+          additionalTargets: ['#lite-avatar'],
+          primary: 'Next',
+          showBlackScreen: false
+        });
+        break;
+      case 5:
+        this.show({
+          eyebrow: 'One more thing',
+          title: 'Want to learn about more features?',
+          body: 'Check out <strong>Content Mate Pro</strong>: test several versions of a script as trial reels, review scripts card by card, keep clinic notes, a script library, cloud sync and more. It’s only called Pro because it has a lot more in it. <strong>It’s free too</strong>, and you can come back to Lite anytime.',
+          diagram: '<div class="tutorial-awakening" aria-hidden="true"><span class="tutorial-awakening-core">⚡</span></div>',
+          primary: 'Check out Pro',
+          onPrimary: () => this.finish(false, { openPro: true }),
+          secondary: 'Stay in Lite',
+          onSecondary: () => this.finish(false),
+          back: true,
+          centered: true,
+          showBlackScreen: true
+        });
+        break;
+      default:
+        this.finish(false);
+    }
+  }
+}
+
 /* js/lite.js */
 /**
  * Content Mate Lite — "your social media intern".
@@ -27674,6 +27782,7 @@ class IdeaMateTutorial extends WorkflowTutorial {
  * Names in this file are prefixed (LITE_ / lite) because the standalone bundle
  * concatenates every module into one scope.
  */
+
 
 
 
@@ -27880,8 +27989,14 @@ function liteBuildPrompt(profile, ideas) {
   const length = LITE_LENGTHS.includes(profile.reelLength) ? profile.reelLength : '40s';
   const ideaLines = ideas.map((idea, index) => {
     const detail = [idea.description, idea.evidence].filter((text) => text && !/^Research priority/i.test(text)).join(' ');
-    return `${index + 1}. ${idea.title}${detail ? ` — ${detail}` : ''}`;
+    const answer = String(idea.answer || '').trim().replace(/\s*\n\s*/g, ' / ');
+    return `${index + 1}. ${idea.title}${detail ? ` — ${detail}` : ''}${answer ? `\n   Doctor's own answer: ${answer}` : ''}`;
   }).join('\n');
+  const answersNote = ideas.some((idea) => String(idea.answer || '').trim())
+    ? `\nTHE DOCTOR'S ANSWERS
+Where an idea has "Doctor's own answer", build that script around it. Keep the doctor's facts, advice, opinion and memorable phrases; your job is to shape it into a strong hook, a natural spoken script and a call to action. Do not contradict it or add medical claims it does not support. For ideas without an answer, use only general, well-established medical knowledge.
+`
+    : '';
 
   return `You are the social media intern for ${profile.name || 'a doctor'} (${profile.specialty || 'Medicine'}), who posts short videos (Instagram Reels) for ${String(profile.audience || 'Patients').toLowerCase()}.
 
@@ -27894,7 +28009,7 @@ DOCTOR SETTINGS
 
 IDEAS
 ${ideaLines}
-
+${answersNote}
 HOW TO WRITE EACH SCRIPT
 ${liteWritingInstructions(profile)}
 
@@ -27992,7 +28107,7 @@ async function liteSaveScripts(parsed, trip) {
     created.push(reel);
   }
 
-  const ideaIds = trip.ideas.map((idea) => idea.id);
+  const ideaIds = [...new Set(parsed.map((item) => item.idea?.id).filter(Boolean))];
   liteUpdateIdeas(ideaIds, (idea) => ({ status: 'used', usedAt: now, useCount: (idea.useCount || 0) + 1, useNote: 'Scripted in Content Mate Lite' }));
   return created.sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date));
 }
@@ -28045,6 +28160,12 @@ const LiteApp = {
     }
     const hash = window.location.hash.replace(/^#/, '');
     await this.go(['home', 'ideas', 'calendar', 'write'].includes(hash) ? hash : 'home');
+    if (!profile.liteTutorialSeen && !liteGetTrip()) this.startTour();
+  },
+
+  startTour() {
+    this.tour = this.tour || new LiteTutorial(this.app, this);
+    this.tour.start();
   },
 
   shell(profile) {
@@ -28112,12 +28233,19 @@ const LiteApp = {
     let html = `<section class="lite-hello"><h1>${liteGreeting(profile.name)}</h1><p>${summary}</p></section>`;
 
     if (trip) {
+      const n = trip.ideas.length;
+      const stage = trip.stage || 'send';
+      const card = stage === 'answer'
+        ? ['In progress', `Answer ${n} patient ${n === 1 ? 'question' : 'questions'}`, 'Add your take in a few words so the scripts sound like you.', 'Continue →']
+        : stage === 'review'
+          ? ['Ready to check', `${(trip.parsed || []).length} scripts are waiting for you`, 'Read them over, edit anything, then I’ll schedule them.', 'Check scripts →']
+          : ['Waiting on ChatGPT', `${n} ${n === 1 ? 'script is' : 'scripts are'} being written`, 'Once ChatGPT finishes, copy its reply and bring it back here.', 'Paste ChatGPT’s reply'];
       html += `
         <section class="lite-card lite-card-waiting">
-          <div class="lite-card-kicker">Waiting on ChatGPT</div>
-          <h2>${trip.ideas.length} ${trip.ideas.length === 1 ? 'script is' : 'scripts are'} being written</h2>
-          <p>Once ChatGPT finishes, copy its reply and bring it back here. I’ll schedule everything for you.</p>
-          <div class="lite-actions"><button class="lite-btn lite-btn-primary" data-act="resume-trip">Paste ChatGPT’s reply</button></div>
+          <div class="lite-card-kicker">${card[0]}</div>
+          <h2>${escapeHtml(card[1])}</h2>
+          <p>${card[2]}</p>
+          <div class="lite-actions"><button class="lite-btn lite-btn-primary" data-act="resume-trip">${card[3]}</button></div>
         </section>`;
     }
 
@@ -28285,6 +28413,7 @@ const LiteApp = {
         <button class="lite-btn lite-btn-primary" id="lite-write">Write ${this.selected.length} ${this.selected.length === 1 ? 'script' : 'scripts'} →</button>
       </div>`;
 
+    main.querySelector('.lite-ideas')?.setAttribute('id', 'lite-ideas-first');
     const rerender = () => this.renderIdeas(main, profile);
     main.querySelector('#lite-add-idea').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -28333,7 +28462,7 @@ const LiteApp = {
     const ideas = this.selected.map((id) => all.find((idea) => idea.id === id)).filter(Boolean)
       .map((idea) => ({ id: idea.id, title: idea.title, description: idea.description || '', evidence: idea.evidence || '', category: idea.category || '', subcategory: idea.subcategory || '' }));
     if (!ideas.length) return;
-    liteSaveTrip({ ideas, prompt: liteBuildPrompt(profile, ideas), createdAt: new Date().toISOString(), sentAt: null });
+    liteSaveTrip({ ideas: ideas.map((idea) => ({ ...idea, answer: '' })), stage: 'answer', prompt: '', promptEdited: false, createdAt: new Date().toISOString(), sentAt: null });
     this.selected = [];
     this.pinned = [];
     this.pickedBanner = false;
@@ -28345,15 +28474,24 @@ const LiteApp = {
   renderWrite(main, profile) {
     const trip = liteGetTrip();
     if (!trip) { this.go('ideas'); return; }
+    const stage = trip.stage || (trip.parsed ? 'review' : 'send');
+    if (stage === 'answer') { this.renderAnswers(main, profile, trip); return; }
+    if (stage === 'review') { this.renderReview(main, profile, trip); return; }
+    if (!trip.prompt) {
+      trip.prompt = liteBuildPrompt(profile, trip.ideas);
+      liteSaveTrip(trip);
+    }
     const sent = Boolean(trip.sentAt);
     const n = trip.ideas.length;
+    const answered = trip.ideas.filter((idea) => String(idea.answer || '').trim()).length;
 
     main.innerHTML = `
       <div class="lite-page lite-page-write">
         <button class="lite-back" id="lite-trip-cancel">← Cancel</button>
+        <div class="lite-progress" aria-label="Step 2 of 3"><span class="done"></span><span class="on"></span><span></span></div>
         <section class="lite-hello">
           <h1>Let’s get ${n} ${n === 1 ? 'script' : 'scripts'} written</h1>
-          <p>I’ve written the instructions. ChatGPT (free is fine) does the writing. You just carry them over and back.</p>
+          <p>I’ve turned ${answered ? `your ${answered === 1 ? 'answer' : 'answers'}` : 'the questions'} into instructions. ChatGPT (free is fine) does the writing. You just carry them over and back.</p>
         </section>
         <ol class="lite-steps">
           <li class="lite-step ${sent ? 'done' : 'current'}">
@@ -28361,9 +28499,15 @@ const LiteApp = {
             <div class="lite-step-body">
               <h3>Send to ChatGPT</h3>
               <p>I’ll copy the instructions and open ChatGPT. Paste them in the message box and press send.</p>
-              <details class="lite-details"><summary>${n} ${n === 1 ? 'idea' : 'ideas'} included</summary><ul>${trip.ideas.map((idea) => `<li>${escapeHtml(idea.title)}</li>`).join('')}</ul></details>
+              <details class="lite-details"><summary>${n} ${n === 1 ? 'question' : 'questions'} included${answered ? ` · ${answered} with your answer` : ''}</summary><ul>${trip.ideas.map((idea) => `<li>${escapeHtml(idea.title)}${String(idea.answer || '').trim() ? ' <span class="lite-ans-tag">your answer</span>' : ''}</li>`).join('')}</ul></details>
+              <details class="lite-details lite-prompt-box" id="lite-prompt-box">
+                <summary>See or edit the prompt${trip.promptEdited ? ' · edited' : ''}</summary>
+                <textarea id="lite-prompt-edit" class="lite-textarea lite-prompt-text" rows="12" spellcheck="false">${escapeHtml(trip.prompt)}</textarea>
+                <div class="lite-prompt-tools"><span id="lite-prompt-saved" class="lite-muted">Changes save automatically.</span><button class="lite-link" id="lite-prompt-reset" ${trip.promptEdited ? '' : 'hidden'}>Undo my edits</button></div>
+              </details>
               <div class="lite-actions">
                 <button class="lite-btn ${sent ? 'lite-btn-secondary' : 'lite-btn-primary'}" id="lite-send">${sent ? 'Copy & open again' : 'Copy & open ChatGPT ↗'}</button>
+                <button class="lite-btn lite-btn-ghost" id="lite-edit-answers">← Change my answers</button>
               </div>
             </div>
           </li>
@@ -28379,7 +28523,7 @@ const LiteApp = {
           </li>
           <li class="lite-step">
             <div class="lite-step-num">3</div>
-            <div class="lite-step-body"><h3>I schedule everything</h3><p>Scripts and captions land on your calendar automatically.</p></div>
+            <div class="lite-step-body"><h3>Check, then I schedule</h3><p>You read the scripts and change anything you like. Then they land on your calendar.</p></div>
           </li>
         </ol>
       </div>`;
@@ -28389,7 +28533,9 @@ const LiteApp = {
       try {
         const parsed = liteParseReply(text, trip);
         errorBox.classList.add('hidden');
-        this.finishTrip(main, parsed, trip);
+        const next = { ...liteGetTrip(), parsed, stage: 'review' };
+        liteSaveTrip(next);
+        this.renderReview(main, profile, next);
       } catch (error) {
         const fix = 'Please send the complete JSON again in one code block.';
         errorBox.innerHTML = `<strong>Hmm, that didn’t work.</strong> ${escapeHtml(error.message)}<button class="lite-btn lite-btn-ghost lite-btn-sm" id="lite-copy-fix">Copy a message for ChatGPT</button>`;
@@ -28398,15 +28544,35 @@ const LiteApp = {
       }
     };
 
-    main.querySelector('#lite-trip-cancel').addEventListener('click', () => {
-      if (!confirm('Cancel these scripts? Your ideas stay in the idea list.')) return;
-      liteSaveTrip(null);
-      this.go('ideas');
+    main.querySelector('#lite-trip-cancel').addEventListener('click', () => this.cancelTrip());
+    const promptArea = main.querySelector('#lite-prompt-edit');
+    let promptTimer = null;
+    promptArea.addEventListener('input', () => {
+      clearTimeout(promptTimer);
+      promptTimer = setTimeout(() => {
+        liteSaveTrip({ ...liteGetTrip(), prompt: promptArea.value, promptEdited: true });
+        main.querySelector('#lite-prompt-saved').textContent = 'Saved. ChatGPT gets your version.';
+        main.querySelector('#lite-prompt-reset').hidden = false;
+      }, 300);
+    });
+    main.querySelector('#lite-prompt-reset').addEventListener('click', () => {
+      const latest = liteGetTrip();
+      liteSaveTrip({ ...latest, prompt: liteBuildPrompt(profile, latest.ideas), promptEdited: false });
+      this.renderWrite(main, profile);
+      main.querySelector('#lite-prompt-box')?.setAttribute('open', '');
+    });
+    main.querySelector('#lite-edit-answers').addEventListener('click', () => {
+      const latest = liteGetTrip();
+      if (latest.promptEdited && !confirm('Going back rebuilds the prompt from your answers, so your prompt edits will be replaced. Continue?')) return;
+      liteSaveTrip({ ...latest, stage: 'answer' });
+      this.renderWrite(main, profile);
     });
     main.querySelector('#lite-send').addEventListener('click', async () => {
-      await liteCopy(trip.prompt, 'Instructions copied. Paste them into ChatGPT and send.');
+      clearTimeout(promptTimer);
+      const latest = { ...liteGetTrip(), prompt: promptArea.value };
+      await liteCopy(latest.prompt, 'Instructions copied. Paste them into ChatGPT and send.');
       window.open('https://chatgpt.com/', '_blank', 'noopener');
-      liteSaveTrip({ ...trip, sentAt: new Date().toISOString() });
+      liteSaveTrip({ ...latest, sentAt: new Date().toISOString() });
       setTimeout(() => this.renderWrite(main, profile), 400);
     });
     main.querySelector('#lite-paste-btn').addEventListener('click', async () => {
@@ -28424,6 +28590,147 @@ const LiteApp = {
     area.addEventListener('input', () => { if (area.value.trim().endsWith('}') || area.value.trim().endsWith('```')) tryImport(area.value); });
   },
 
+  cancelTrip() {
+    if (!confirm('Cancel these scripts? Your ideas stay in the idea list.')) return;
+    liteSaveTrip(null);
+    this.go('ideas');
+  },
+
+  /* Step 1: the doctor answers each patient question in their own words. */
+  renderAnswers(main, profile, trip) {
+    const n = trip.ideas.length;
+    main.innerHTML = `
+      <div class="lite-page lite-page-write">
+        <button class="lite-back" id="lite-trip-cancel">← Cancel</button>
+        <div class="lite-progress" aria-label="Step 1 of 3"><span class="on"></span><span></span><span></span></div>
+        <section class="lite-hello">
+          <h1>How would you answer ${n === 1 ? 'this' : 'these'}?</h1>
+          <p>Write it the way you’d say it to a patient: a few lines or bullet points is plenty. I’ll shape it into a script that sounds like you. Leave one blank and I’ll handle it.</p>
+        </section>
+        <div class="lite-answers">
+          ${trip.ideas.map((idea, i) => `
+            <section class="lite-card lite-answer" style="animation-delay:${i * 70}ms">
+              <div class="lite-card-kicker">Question ${i + 1} of ${n}</div>
+              <h2>${escapeHtml(idea.title)}</h2>
+              ${idea.description && !/^Research priority/i.test(idea.description) ? `<p class="lite-answer-hint">${escapeHtml(idea.description)}</p>` : ''}
+              <textarea class="lite-textarea" data-answer="${i}" rows="4" placeholder="e.g. Most of the time it’s… I tell my patients to… See a doctor straight away if…">${escapeHtml(idea.answer || '')}</textarea>
+            </section>`).join('')}
+        </div>
+        <div class="lite-actions lite-actions-center">
+          <button class="lite-btn lite-btn-primary lite-btn-lg" id="lite-answers-done">Make my ChatGPT prompt →</button>
+        </div>
+        <p class="lite-footnote">Your answers save as you type.</p>
+      </div>`;
+
+    const save = () => {
+      const latest = liteGetTrip() || trip;
+      main.querySelectorAll('[data-answer]').forEach((area) => {
+        const idea = latest.ideas[Number(area.dataset.answer)];
+        if (idea) idea.answer = area.value;
+      });
+      liteSaveTrip(latest);
+      return latest;
+    };
+    let timer = null;
+    main.querySelectorAll('[data-answer]').forEach((area) => area.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(save, 300); }));
+    main.querySelector('#lite-trip-cancel').addEventListener('click', () => this.cancelTrip());
+    main.querySelector('#lite-answers-done').addEventListener('click', () => {
+      clearTimeout(timer);
+      const latest = save();
+      liteSaveTrip({ ...latest, stage: 'send', prompt: liteBuildPrompt(profile, latest.ideas), promptEdited: false });
+      window.scrollTo(0, 0);
+      this.renderWrite(main, profile);
+    });
+  },
+
+  /* Step 3: read and edit every script before anything is scheduled. */
+  renderReview(main, profile, trip) {
+    const parsed = trip.parsed || [];
+    const editing = this.reviewEditing ?? null;
+    const n = parsed.length;
+
+    const view = (item, i) => `
+      <section class="lite-card lite-review-card" data-card="${i}">
+        <div class="lite-card-kicker">Script ${i + 1} of ${n}<span class="lite-chip">${escapeHtml(item.format || 'Reel')}</span></div>
+        <h2>${escapeHtml(item.title)}</h2>
+        <div class="lite-script">${item.hook ? `<p class="lite-script-hook">${liteFormatScript(item.hook)}</p>` : ''}<p>${liteFormatScript(item.script)}</p>${item.cta ? `<p class="lite-script-cta">${liteFormatScript(item.cta)}</p>` : ''}</div>
+        ${item.caption ? `<details class="lite-details"><summary>Caption</summary><div class="lite-caption">${escapeHtml(item.caption).replace(/\n/g, '<br>')}</div></details>` : ''}
+        <div class="lite-actions">
+          <button class="lite-btn lite-btn-secondary" data-edit="${i}">✎ Edit</button>
+          <button class="lite-btn lite-btn-ghost" data-drop="${i}">Don’t use this one</button>
+        </div>
+      </section>`;
+    const form = (item, i) => `
+      <section class="lite-card lite-review-card editing" data-card="${i}">
+        <div class="lite-card-kicker">Editing script ${i + 1}</div>
+        <label class="lite-label" for="lr-title">Title</label><input id="lr-title" class="lite-input" value="${escapeHtml(item.title)}">
+        <label class="lite-label" for="lr-hook">Opening line</label><textarea id="lr-hook" class="lite-textarea" rows="2">${escapeHtml(item.hook)}</textarea>
+        <label class="lite-label" for="lr-body">Script</label><textarea id="lr-body" class="lite-textarea" rows="9">${escapeHtml(item.script)}</textarea>
+        <label class="lite-label" for="lr-cta">Closing line</label><textarea id="lr-cta" class="lite-textarea" rows="2">${escapeHtml(item.cta)}</textarea>
+        <label class="lite-label" for="lr-caption">Caption</label><textarea id="lr-caption" class="lite-textarea" rows="4">${escapeHtml(item.caption)}</textarea>
+        <div class="lite-actions"><button class="lite-btn lite-btn-ghost" id="lr-cancel">Cancel</button><button class="lite-btn lite-btn-primary" id="lr-save">Save changes</button></div>
+      </section>`;
+
+    main.innerHTML = `
+      <div class="lite-page lite-page-write">
+        <button class="lite-back" id="lite-review-back">← Paste a different reply</button>
+        <div class="lite-progress" aria-label="Step 3 of 3"><span class="done"></span><span class="done"></span><span class="on"></span></div>
+        <section class="lite-hello">
+          <h1>${n ? `Your ${n} ${n === 1 ? 'script is' : 'scripts are'} here` : 'No scripts left'}</h1>
+          <p>${n ? 'Read them over and tap <strong>Edit</strong> to change anything. Nothing is scheduled until you say so.' : 'You removed every script. Paste a different reply, or cancel.'}</p>
+        </section>
+        ${parsed.map((item, i) => (i === editing ? form(item, i) : view(item, i))).join('')}
+        <div class="lite-actions lite-actions-center">
+          ${n ? `<button class="lite-btn lite-btn-primary lite-btn-lg" id="lite-schedule" ${editing !== null ? 'disabled' : ''}>Looks good, schedule ${n === 1 ? 'it' : 'them'} →</button>` : '<button class="lite-btn lite-btn-secondary" id="lite-review-cancel">Cancel these scripts</button>'}
+        </div>
+        ${editing !== null ? '<p class="lite-footnote">Save or cancel your edit first.</p>' : ''}
+      </div>`;
+
+    const rerender = () => this.renderReview(main, profile, liteGetTrip());
+    const update = (fn) => { const latest = liteGetTrip(); fn(latest.parsed); liteSaveTrip(latest); };
+
+    main.querySelector('#lite-review-back').addEventListener('click', () => {
+      if (!confirm('Go back and paste a different reply? Edits to these scripts will be lost.')) return;
+      this.reviewEditing = null;
+      liteSaveTrip({ ...liteGetTrip(), parsed: null, stage: 'send' });
+      this.renderWrite(main, profile);
+    });
+    main.querySelector('#lite-review-cancel')?.addEventListener('click', () => this.cancelTrip());
+    main.querySelectorAll('[data-edit]').forEach((btn) => btn.addEventListener('click', () => {
+      this.reviewEditing = Number(btn.dataset.edit);
+      rerender();
+      main.querySelector(`[data-card="${this.reviewEditing}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }));
+    main.querySelectorAll('[data-drop]').forEach((btn) => btn.addEventListener('click', () => {
+      const i = Number(btn.dataset.drop);
+      update((list) => list.splice(i, 1));
+      showToast('Removed. That idea stays in your list for next time.', 'info');
+      rerender();
+    }));
+    main.querySelector('#lr-cancel')?.addEventListener('click', () => { this.reviewEditing = null; rerender(); });
+    main.querySelector('#lr-save')?.addEventListener('click', () => {
+      const i = this.reviewEditing;
+      update((list) => {
+        Object.assign(list[i], {
+          title: main.querySelector('#lr-title').value.trim() || list[i].title,
+          hook: main.querySelector('#lr-hook').value.trim(),
+          script: main.querySelector('#lr-body').value.trim(),
+          cta: main.querySelector('#lr-cta').value.trim(),
+          caption: main.querySelector('#lr-caption').value.trim()
+        });
+      });
+      this.reviewEditing = null;
+      showToast('Saved.', 'success');
+      rerender();
+    });
+    main.querySelector('#lite-schedule')?.addEventListener('click', (event) => {
+      event.currentTarget.disabled = true;
+      const latest = liteGetTrip();
+      this.reviewEditing = null;
+      this.finishTrip(main, latest.parsed, latest);
+    });
+  },
+
   async finishTrip(main, parsed, trip) {
     const created = await liteSaveScripts(parsed, trip);
     liteSaveTrip(null);
@@ -28432,7 +28739,7 @@ const LiteApp = {
       <div class="lite-page lite-page-done">
         <div class="lite-burst" aria-hidden="true">✨</div>
         <h1>Done! ${created.length} ${created.length === 1 ? 'post is' : 'posts are'} scheduled.</h1>
-        <p>Scripts and captions are ready. I’ll show you what to film on the day.${missing > 0 ? ` (${missing} ${missing === 1 ? 'idea was' : 'ideas were'} missing from ChatGPT’s reply. Pick ${missing === 1 ? 'it' : 'them'} again anytime.)` : ''}</p>
+        <p>Scripts and captions are ready. I’ll show you what to film on the day.${missing > 0 ? ` (${missing} ${missing === 1 ? 'idea wasn’t' : 'ideas weren’t'} scripted this time. ${missing === 1 ? 'It stays' : 'They stay'} in your idea list.)` : ''}</p>
         <div class="lite-list lite-list-reveal">${created.map((reel, index) => this.rowHtml(reel).replace('class="lite-row"', `class="lite-row" style="animation-delay:${index * 90}ms"`)).join('')}</div>
         <div class="lite-actions lite-actions-center">
           <button class="lite-btn lite-btn-secondary" id="lite-done-cal">See calendar</button>
@@ -28594,10 +28901,10 @@ const LiteApp = {
             <select id="lst-length" class="lite-input">${LITE_LENGTHS.map((l) => `<option ${l === (LITE_LENGTHS.includes(profile.reelLength) ? profile.reelLength : '40s') ? 'selected' : ''}>${l}</option>`).join('')}</select>
             <div class="lite-actions"><button class="lite-btn lite-btn-primary" type="submit">Save</button></div>
             <div class="lite-sheet-block lite-pro-box">
-              <div><strong>Want every feature?</strong><p>Pro adds trial reels, performance checks, notes, a script library, cloud sync and fine-grained controls. Your posts and ideas come with you.</p></div>
-              <button type="button" class="lite-btn lite-btn-secondary" id="lst-pro">Switch to Pro</button>
+              <div><strong>Want more features?</strong><p>Pro adds trial reels, card-by-card script review, notes, a script library, cloud sync and fine-grained controls. It’s free too. Your posts and ideas come with you, and you can switch back anytime.</p></div>
+              <button type="button" class="lite-btn lite-btn-secondary" id="lst-pro">Check out Pro ⚡</button>
             </div>
-            <div class="lite-sheet-more"><button type="button" class="lite-link" id="lst-install">Add to home screen</button><button type="button" class="lite-link" id="lst-backup">Download a backup</button></div>
+            <div class="lite-sheet-more"><button type="button" class="lite-link" id="lst-tour">Replay the tour</button><button type="button" class="lite-link" id="lst-install">Add to home screen</button><button type="button" class="lite-link" id="lst-backup">Download a backup</button></div>
           </form>`;
         let per = freq.perWeek;
         body.querySelectorAll('[data-per]').forEach((btn) => btn.addEventListener('click', () => {
@@ -28621,6 +28928,7 @@ const LiteApp = {
           this.go(this.tab);
         });
         body.querySelector('#lst-pro').addEventListener('click', () => window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'pro' } })));
+        body.querySelector('#lst-tour').addEventListener('click', () => { close(); this.startTour(); });
         body.querySelector('#lst-install').addEventListener('click', () => { close(); window.dispatchEvent(new CustomEvent('contentmate-show-install-prompt')); });
         body.querySelector('#lst-backup').addEventListener('click', async () => {
           const data = await db.exportFullDatabase();
@@ -28673,11 +28981,8 @@ const LiteApp = {
         draft.language = box.querySelector('#lob-language').value;
         stepTwo();
       });
-      box.querySelector('#lob-pro').addEventListener('click', async () => {
-        const latest = await db.getProfile();
-        await db.saveProfile({ ...latest, appMode: 'pro' });
-        window.location.hash = '';
-        window.location.reload();
+      box.querySelector('#lob-pro').addEventListener('click', () => {
+        window.dispatchEvent(new CustomEvent('contentmate-set-mode', { detail: { mode: 'pro' } }));
       });
     };
 
@@ -28723,6 +29028,7 @@ const LiteApp = {
       this.pinned = [...this.selected];
       this.pickedBanner = true;
       await this.go('ideas');
+      setTimeout(() => this.startTour(), 500);
     };
 
     stepOne();
@@ -28968,6 +29274,42 @@ function startClaudeBridge() {
 
 
 
+const PRO_UNLOCK_KEY = 'cm_pro_unlock';
+
+/**
+ * The "unleashing Pro" moment after switching from Lite. Resolves with what
+ * the doctor chose: 'tour', 'explore' or 'lite'.
+ */
+function showProUnlock() {
+  const features = ['Trial reels', 'Script review deck', 'Clinic notes', 'Script library', 'Performance feedback', 'IdeaMate', 'Cloud sync', 'Fine-grained schedule'];
+  const overlay = document.createElement('div');
+  overlay.className = 'pro-unlock';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-label', 'Content Mate Pro unlocked');
+  overlay.innerHTML = `
+    <div class="pro-unlock-rays" aria-hidden="true"></div>
+    <div class="pro-unlock-stage">
+      <div class="pro-unlock-orb" aria-hidden="true"><span class="pro-unlock-ring r1"></span><span class="pro-unlock-ring r2"></span><span class="pro-unlock-ring r3"></span><span class="pro-unlock-bolt">⚡</span></div>
+      <p class="pro-unlock-line l1">Nice!</p>
+      <h1 class="pro-unlock-line l2">Unleashing the full power of <span>Content Mate</span></h1>
+      <div class="pro-unlock-chips" aria-hidden="true">${features.map((f, i) => `<span style="--i:${i}">${f}</span>`).join('')}</div>
+      <p class="pro-unlock-line l3">Hope it doesn’t overwhelm you 😅 You can switch back to Lite anytime from Settings.</p>
+      <div class="pro-unlock-actions pro-unlock-line l4">
+        <button class="btn btn-primary btn-lg" data-unlock="tour">Show me around →</button>
+        <button class="btn btn-ghost" data-unlock="explore">I’ll explore myself</button>
+      </div>
+      <button class="pro-unlock-back pro-unlock-line l4" data-unlock="lite">Take me back to Lite</button>
+    </div>`;
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => overlay.classList.add('go'));
+  return new Promise((resolve) => {
+    overlay.querySelectorAll('[data-unlock]').forEach((btn) => btn.addEventListener('click', () => {
+      overlay.classList.add('leaving');
+      setTimeout(() => { overlay.remove(); resolve(btn.dataset.unlock); }, 450);
+    }));
+  });
+}
+
 class ContentOSApp {
   constructor() {
     this.currentView = 'dashboard';
@@ -29001,8 +29343,14 @@ class ContentOSApp {
     }
 
     const updatedProfile = await db.getProfile();
-    // Pro is the default. Lite is unlocked by typing LITE in Settings → Developer options.
-    this.mode = updatedProfile.appMode === 'lite' ? 'lite' : 'pro';
+    // New workspaces start in Lite. Workspaces set up in Pro before Lite
+    // existed (onboarded, no mode saved) stay in Pro.
+    if (updatedProfile.appMode === 'lite' || updatedProfile.appMode === 'pro') this.mode = updatedProfile.appMode;
+    else this.mode = updatedProfile.onboarded ? 'pro' : 'lite';
+    const unlockingPro = this.mode === 'pro' && localStorage.getItem(PRO_UNLOCK_KEY) === '1';
+    localStorage.removeItem(PRO_UNLOCK_KEY);
+    if (unlockingPro) this.proUnlock = showProUnlock();
+    document.documentElement.classList.remove('cm-unlocking');
     window.addEventListener('contentmate-set-mode', (event) => this.setMode(event.detail?.mode));
     const sideName = document.getElementById('sidebar-dr-name');
     if (sideName) sideName.textContent = updatedProfile.name || 'Doctor Workspace';
@@ -29050,7 +29398,13 @@ class ContentOSApp {
     const hash = window.location.hash.replace(/^#/, '');
     await this.navigateTo(hash || 'dashboard');
 
-    if (!updatedProfile.onboarded) {
+    if (unlockingPro) {
+      // Just switched from Lite: let the animation finish, then guide them.
+      const choice = await this.proUnlock;
+      if (!updatedProfile.onboarded) await this.startOnboarding();
+      else if (choice === 'tour') this.tutorial.start();
+      else if (choice === 'lite') this.setMode('lite');
+    } else if (!updatedProfile.onboarded) {
       await this.startOnboarding();
     } else {
       // Queued by the tutorial just before it reloaded the page.
@@ -29123,6 +29477,7 @@ class ContentOSApp {
     if (mode !== 'lite' && mode !== 'pro') return;
     const profile = await db.getProfile();
     await db.saveProfile({ ...profile, appMode: mode });
+    if (mode === 'pro') localStorage.setItem(PRO_UNLOCK_KEY, '1');
     history.replaceState(null, '', window.location.pathname + window.location.search);
     window.location.reload();
   }
@@ -29629,6 +29984,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const app = new ContentOSApp();
   app.init().catch((error) => {
     console.error('[Content Mate startup]', error);
+    document.documentElement.classList.remove('cm-unlocking');
     const container = document.getElementById('view-container');
     if (!container) return;
     container.innerHTML = `
