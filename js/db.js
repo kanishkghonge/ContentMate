@@ -97,7 +97,8 @@ export const defaultDoctorProfile = {
   cta: 'both', // 'caption' | 'comment' | 'both'
   reelLength: '45-60s',
   postingDays: ['Daily'], // Calendar days on which auto-scheduling may place posts
-  maxPostsPerDay: 3, // A firm safety limit; the scheduler aims for an even split below this.
+  maxMainPerDay: 1, // Auto-scheduling limit for main reels on one day (hand-picked dates may go over).
+  maxTrialPerDay: 2, // Auto-scheduling limit for trial reels on one day.
   schedulerVersion: 2,
   enableFilmingWorkflow: true, // Keep filming tasks visible for new workspaces
   enableTrialReelWorkflow: true, // Test-and-evaluate workflow stays on by default
@@ -137,7 +138,7 @@ export const db = {
           resolve({
             ...defaultDoctorProfile,
             ...req.result,
-            ...(isLegacySchedule ? { postingDays: ['Daily'], maxPostsPerDay: 3, schedulerVersion: 2 } : {})
+            ...(isLegacySchedule ? { postingDays: ['Daily'], schedulerVersion: 2 } : {})
           });
         };
         req.onerror = () => reject(req.error || new Error('Could not read the workspace profile.'));

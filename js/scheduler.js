@@ -42,16 +42,33 @@ function isPostingDay(date, postingDays) {
   return postingDays.includes(DAY_NAMES[date.getDay()]);
 }
 
-/** The doctor's daily post limit (1-3). Every scheduling path uses this one rule. */
-export function getDailyCap(profile) {
-  return Math.min(3, Math.max(1, Number(profile?.maxPostsPerDay) || 3));
+/** Which daily limit a reel counts against: main reels have their own, everything else is a trial. */
+export function reelKind(reel) {
+  return reel?.is_main_reel === true ? 'main' : 'trial';
 }
 
-/** Posts already on each date, ignoring archived reels and any ids in `skipIds`. */
-export function countPostsByDate(reels, skipIds = new Set()) {
+const DEFAULT_DAILY_CAP = { main: 1, trial: 2 };
+
+/**
+ * The doctor's daily limit (1-3) for one kind of reel: 'main' or 'trial'.
+ * Only automatic scheduling obeys it. A date the doctor picks by hand is
+ * always allowed, even past the limit.
+ */
+export function getDailyCap(profile, kind = 'trial') {
+  const key = kind === 'main' ? 'maxMainPerDay' : 'maxTrialPerDay';
+  const value = Number(profile?.[key]) || DEFAULT_DAILY_CAP[kind === 'main' ? 'main' : 'trial'];
+  return Math.min(3, Math.max(1, value));
+}
+
+/**
+ * Posts already on each date, ignoring archived reels and any ids in
+ * `skipIds`. Pass `kind` to count only main or only trial reels.
+ */
+export function countPostsByDate(reels, skipIds = new Set(), kind = null) {
   const counts = {};
   reels.forEach((reel) => {
     if (!reel.scheduled_date || reel.status === 'archived' || skipIds.has(reel.id)) return;
+    if (kind && reelKind(reel) !== kind) return;
     counts[reel.scheduled_date] = (counts[reel.scheduled_date] || 0) + 1;
   });
   return counts;
@@ -166,7 +183,6 @@ export async function recalculateFutureSchedule() {
   const profile = await db.getProfile();
   const allReels = await db.getScheduledReels();
   const todayStr = formatDateForInput(getSystemDate());
-  const cap = getDailyCap(profile);
   const postingDays = profile.postingDays || ['Daily'];
 
   const frozenReels = allReels.filter((reel) => isFrozenReel(reel, todayStr));
@@ -174,26 +190,33 @@ export async function recalculateFutureSchedule() {
   const mutableReels = allReels.filter((reel) => !frozenIds.has(reel.id));
   if (mutableReels.length === 0) return { updatedCount: 0, totalReels: allReels.length };
 
-  const counts = countPostsByDate(frozenReels.filter((reel) => reel.scheduled_date >= todayStr));
-  const ordered = [...mutableReels].sort((a, b) => String(a.scheduled_date || '').localeCompare(String(b.scheduled_date || '')) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
-  const queue = balanceContentQueue(ordered);
-  const dates = pickPostingSlots(getSystemDate(), queue.length, postingDays, cap, counts);
+  const futureFrozen = frozenReels.filter((reel) => reel.scheduled_date >= todayStr);
+  const byDateThenAge = (a, b) => String(a.scheduled_date || '').localeCompare(String(b.scheduled_date || '')) || String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  const now = new Date().toISOString();
+  const changed = [];
 
-  // Keep a reel and its mirrored trial at least two slots apart when possible.
-  const lastSlot = new Map();
-  queue.forEach((reel, idx) => {
-    const key = reel.parent_trial_reel_id || reel.id;
-    const previous = lastSlot.get(key);
-    if (previous !== undefined && idx - previous < 2) {
-      const swapIdx = Math.min(queue.length - 1, previous + 2);
-      if (swapIdx > idx) [dates[idx], dates[swapIdx]] = [dates[swapIdx], dates[idx]];
-    }
-    lastSlot.set(key, idx);
+  // Main and trial reels each fill their own daily limit.
+  ['main', 'trial'].forEach((kind) => {
+    const queue = balanceContentQueue(mutableReels.filter((reel) => reelKind(reel) === kind).sort(byDateThenAge));
+    if (!queue.length) return;
+    const counts = countPostsByDate(futureFrozen, new Set(), kind);
+    const dates = pickPostingSlots(getSystemDate(), queue.length, postingDays, getDailyCap(profile, kind), counts);
+
+    // Keep a reel and its mirrored trial at least two slots apart when possible.
+    const lastSlot = new Map();
+    queue.forEach((reel, idx) => {
+      const key = reel.parent_trial_reel_id || reel.id;
+      const previous = lastSlot.get(key);
+      if (previous !== undefined && idx - previous < 2) {
+        const swapIdx = Math.min(queue.length - 1, previous + 2);
+        if (swapIdx > idx) [dates[idx], dates[swapIdx]] = [dates[swapIdx], dates[idx]];
+      }
+      lastSlot.set(key, idx);
+    });
+
+    queue.forEach((reel, idx) => changed.push({ ...reel, scheduled_date: dates[idx] || reel.scheduled_date || todayStr, date_set_by_user: false, updated_at: now }));
   });
 
-  const now = new Date().toISOString();
-  const changed = queue
-    .map((reel, idx) => ({ ...reel, scheduled_date: dates[idx] || reel.scheduled_date || todayStr, date_set_by_user: false, updated_at: now }));
   await db.saveScheduledReels(changed);
   return { updatedCount: changed.length, totalReels: allReels.length };
 }
@@ -206,7 +229,6 @@ export async function rescheduleMissedPosts() {
   const profile = await db.getProfile();
   const allReels = await db.getScheduledReels();
   const todayStr = formatDateForInput(getSystemDate());
-  const cap = getDailyCap(profile);
   const postingDays = profile.postingDays || ['Daily'];
 
   const missedReels = allReels
@@ -215,20 +237,26 @@ export async function rescheduleMissedPosts() {
   if (missedReels.length === 0) return { rescheduledCount: 0, totalMissed: 0 };
 
   const missedIds = new Set(missedReels.map((reel) => reel.id));
-  const counts = countPostsByDate(allReels.filter((reel) => reel.scheduled_date >= todayStr), missedIds);
-  const slots = pickPostingSlots(getSystemDate(), missedReels.length, postingDays, cap, counts);
+  const future = allReels.filter((reel) => reel.scheduled_date >= todayStr);
   const now = new Date().toISOString();
-  const moved = missedReels.map((reel, index) => ({ ...reel, scheduled_date: slots[index] || todayStr, date_set_by_user: false, updated_at: now, rescheduled_at: now }));
+  const moved = [];
+  ['main', 'trial'].forEach((kind) => {
+    const ofKind = missedReels.filter((reel) => reelKind(reel) === kind);
+    if (!ofKind.length) return;
+    const counts = countPostsByDate(future, missedIds, kind);
+    const slots = pickPostingSlots(getSystemDate(), ofKind.length, postingDays, getDailyCap(profile, kind), counts);
+    ofKind.forEach((reel, index) => moved.push({ ...reel, scheduled_date: slots[index] || todayStr, date_set_by_user: false, updated_at: now, rescheduled_at: now }));
+  });
   await db.saveScheduledReels(moved);
   return { rescheduledCount: moved.length, totalMissed: missedReels.length };
 }
 
-/** Next free slot for one new reel, on or after `fromDate`. */
-async function nextFreeSlot(fromDate, extraCounts = {}) {
+/** Next free slot for one new reel of `kind` ('main' or 'trial'), on or after `fromDate`. */
+async function nextFreeSlot(fromDate, kind, extraCounts = {}) {
   const [profile, reels] = await Promise.all([db.getProfile(), db.getScheduledReels()]);
-  const counts = countPostsByDate(reels);
+  const counts = countPostsByDate(reels, new Set(), kind);
   Object.entries(extraCounts).forEach(([date, n]) => { counts[date] = (counts[date] || 0) + n; });
-  return pickPostingSlots(fromDate, 1, profile.postingDays || ['Daily'], getDailyCap(profile), counts)[0];
+  return pickPostingSlots(fromDate, 1, profile.postingDays || ['Daily'], getDailyCap(profile, kind), counts)[0];
 }
 
 /**
@@ -242,7 +270,7 @@ export async function scheduleAcceptedScript(script, reelType = 'trial') {
   if (duplicate) return duplicate;
 
   const now = new Date().toISOString();
-  const date = await nextFreeSlot(getSystemDate());
+  const date = await nextFreeSlot(getSystemDate(), reelType === 'main' ? 'main' : 'trial');
   const newReel = {
     id: uuidv4(),
     script_id: script.id,
@@ -266,7 +294,7 @@ export async function scheduleAcceptedScript(script, reelType = 'trial') {
   // A mirrored trial is a separate reel, placed a couple of days after its
   // parent so it can reach a fresh audience.
   if (reelType === 'trial' && profile.enableMirroredTrialWorkflow === true && profile.enableTrialReelWorkflow !== false) {
-    const mirrorDate = await nextFreeSlot(shiftDate(date, 2), { [date]: 1 });
+    const mirrorDate = await nextFreeSlot(shiftDate(date, 2), 'trial', { [date]: 1 });
     reelsToSave.push({
       ...newReel,
       id: uuidv4(),
@@ -287,9 +315,9 @@ export async function mirrorFutureTrialReels() {
   const [profile, reels] = await Promise.all([db.getProfile(), db.getScheduledReels()]);
   const today = formatDateForInput(getSystemDate());
   const now = new Date().toISOString();
-  const cap = getDailyCap(profile);
+  const cap = getDailyCap(profile, 'trial');
   const postingDays = profile.postingDays || ['Daily'];
-  const counts = countPostsByDate(reels);
+  const counts = countPostsByDate(reels, new Set(), 'trial');
   const mirrored = new Set(reels.filter((reel) => reel.is_mirrored_trial).map((reel) => reel.parent_trial_reel_id));
   const mirrors = reels.filter((reel) => (
     reel.is_trial_reel && !reel.is_mirrored_trial && !reel.is_main_reel && !mirrored.has(reel.id) &&
@@ -317,17 +345,11 @@ export async function mirrorFutureTrialReels() {
 
 /**
  * Adds a hand-written script on the exact date the doctor chose. The date is
- * remembered as hand-picked, so tidying the schedule leaves it alone.
+ * remembered as hand-picked, so tidying the schedule leaves it alone. The
+ * daily limits only steer automatic scheduling, so a hand-placed script is
+ * always allowed, even on a day that is already full.
  */
 export async function scheduleManualScript({ title, script, scheduledDate, cta = '' }) {
-  const profile = await db.getProfile();
-  const existingReels = await db.getScheduledReels();
-  const cap = getDailyCap(profile);
-  const postsOnDate = countPostsByDate(existingReels)[scheduledDate] || 0;
-  if (postsOnDate >= cap) {
-    throw new Error(`This day already has the ${cap}-post limit. Choose another date.`);
-  }
-
   const now = new Date().toISOString();
   const newReel = {
     id: uuidv4(),
@@ -362,7 +384,7 @@ export async function promoteToMainReel(trialReelId) {
   if (!reel) throw new Error('Reel not found');
 
   const today = formatDateForInput(getSystemDate());
-  const mainReelDate = await nextFreeSlot(shiftDate(today, 3));
+  const mainReelDate = await nextFreeSlot(shiftDate(today, 3), 'main');
   const now = new Date().toISOString();
 
   const mainReel = {

@@ -14739,7 +14739,8 @@ const defaultDoctorProfile = {
   cta: 'both', // 'caption' | 'comment' | 'both'
   reelLength: '45-60s',
   postingDays: ['Daily'], // Calendar days on which auto-scheduling may place posts
-  maxPostsPerDay: 3, // A firm safety limit; the scheduler aims for an even split below this.
+  maxMainPerDay: 1, // Auto-scheduling limit for main reels on one day (hand-picked dates may go over).
+  maxTrialPerDay: 2, // Auto-scheduling limit for trial reels on one day.
   schedulerVersion: 2,
   enableFilmingWorkflow: true, // Keep filming tasks visible for new workspaces
   enableTrialReelWorkflow: true, // Test-and-evaluate workflow stays on by default
@@ -14779,7 +14780,7 @@ const db = {
           resolve({
             ...defaultDoctorProfile,
             ...req.result,
-            ...(isLegacySchedule ? { postingDays: ['Daily'], maxPostsPerDay: 3, schedulerVersion: 2 } : {})
+            ...(isLegacySchedule ? { postingDays: ['Daily'], schedulerVersion: 2 } : {})
           });
         };
         req.onerror = () => reject(req.error || new Error('Could not read the workspace profile.'));
@@ -21701,16 +21702,33 @@ function isPostingDay(date, postingDays) {
   return postingDays.includes(DAY_NAMES[date.getDay()]);
 }
 
-/** The doctor's daily post limit (1-3). Every scheduling path uses this one rule. */
-function getDailyCap(profile) {
-  return Math.min(3, Math.max(1, Number(profile?.maxPostsPerDay) || 3));
+/** Which daily limit a reel counts against: main reels have their own, everything else is a trial. */
+function reelKind(reel) {
+  return reel?.is_main_reel === true ? 'main' : 'trial';
 }
 
-/** Posts already on each date, ignoring archived reels and any ids in `skipIds`. */
-function countPostsByDate(reels, skipIds = new Set()) {
+const DEFAULT_DAILY_CAP = { main: 1, trial: 2 };
+
+/**
+ * The doctor's daily limit (1-3) for one kind of reel: 'main' or 'trial'.
+ * Only automatic scheduling obeys it. A date the doctor picks by hand is
+ * always allowed, even past the limit.
+ */
+function getDailyCap(profile, kind = 'trial') {
+  const key = kind === 'main' ? 'maxMainPerDay' : 'maxTrialPerDay';
+  const value = Number(profile?.[key]) || DEFAULT_DAILY_CAP[kind === 'main' ? 'main' : 'trial'];
+  return Math.min(3, Math.max(1, value));
+}
+
+/**
+ * Posts already on each date, ignoring archived reels and any ids in
+ * `skipIds`. Pass `kind` to count only main or only trial reels.
+ */
+function countPostsByDate(reels, skipIds = new Set(), kind = null) {
   const counts = {};
   reels.forEach((reel) => {
     if (!reel.scheduled_date || reel.status === 'archived' || skipIds.has(reel.id)) return;
+    if (kind && reelKind(reel) !== kind) return;
     counts[reel.scheduled_date] = (counts[reel.scheduled_date] || 0) + 1;
   });
   return counts;
@@ -21825,7 +21843,6 @@ async function recalculateFutureSchedule() {
   const profile = await db.getProfile();
   const allReels = await db.getScheduledReels();
   const todayStr = formatDateForInput(getSystemDate());
-  const cap = getDailyCap(profile);
   const postingDays = profile.postingDays || ['Daily'];
 
   const frozenReels = allReels.filter((reel) => isFrozenReel(reel, todayStr));
@@ -21833,26 +21850,33 @@ async function recalculateFutureSchedule() {
   const mutableReels = allReels.filter((reel) => !frozenIds.has(reel.id));
   if (mutableReels.length === 0) return { updatedCount: 0, totalReels: allReels.length };
 
-  const counts = countPostsByDate(frozenReels.filter((reel) => reel.scheduled_date >= todayStr));
-  const ordered = [...mutableReels].sort((a, b) => String(a.scheduled_date || '').localeCompare(String(b.scheduled_date || '')) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
-  const queue = balanceContentQueue(ordered);
-  const dates = pickPostingSlots(getSystemDate(), queue.length, postingDays, cap, counts);
+  const futureFrozen = frozenReels.filter((reel) => reel.scheduled_date >= todayStr);
+  const byDateThenAge = (a, b) => String(a.scheduled_date || '').localeCompare(String(b.scheduled_date || '')) || String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  const now = new Date().toISOString();
+  const changed = [];
 
-  // Keep a reel and its mirrored trial at least two slots apart when possible.
-  const lastSlot = new Map();
-  queue.forEach((reel, idx) => {
-    const key = reel.parent_trial_reel_id || reel.id;
-    const previous = lastSlot.get(key);
-    if (previous !== undefined && idx - previous < 2) {
-      const swapIdx = Math.min(queue.length - 1, previous + 2);
-      if (swapIdx > idx) [dates[idx], dates[swapIdx]] = [dates[swapIdx], dates[idx]];
-    }
-    lastSlot.set(key, idx);
+  // Main and trial reels each fill their own daily limit.
+  ['main', 'trial'].forEach((kind) => {
+    const queue = balanceContentQueue(mutableReels.filter((reel) => reelKind(reel) === kind).sort(byDateThenAge));
+    if (!queue.length) return;
+    const counts = countPostsByDate(futureFrozen, new Set(), kind);
+    const dates = pickPostingSlots(getSystemDate(), queue.length, postingDays, getDailyCap(profile, kind), counts);
+
+    // Keep a reel and its mirrored trial at least two slots apart when possible.
+    const lastSlot = new Map();
+    queue.forEach((reel, idx) => {
+      const key = reel.parent_trial_reel_id || reel.id;
+      const previous = lastSlot.get(key);
+      if (previous !== undefined && idx - previous < 2) {
+        const swapIdx = Math.min(queue.length - 1, previous + 2);
+        if (swapIdx > idx) [dates[idx], dates[swapIdx]] = [dates[swapIdx], dates[idx]];
+      }
+      lastSlot.set(key, idx);
+    });
+
+    queue.forEach((reel, idx) => changed.push({ ...reel, scheduled_date: dates[idx] || reel.scheduled_date || todayStr, date_set_by_user: false, updated_at: now }));
   });
 
-  const now = new Date().toISOString();
-  const changed = queue
-    .map((reel, idx) => ({ ...reel, scheduled_date: dates[idx] || reel.scheduled_date || todayStr, date_set_by_user: false, updated_at: now }));
   await db.saveScheduledReels(changed);
   return { updatedCount: changed.length, totalReels: allReels.length };
 }
@@ -21865,7 +21889,6 @@ async function rescheduleMissedPosts() {
   const profile = await db.getProfile();
   const allReels = await db.getScheduledReels();
   const todayStr = formatDateForInput(getSystemDate());
-  const cap = getDailyCap(profile);
   const postingDays = profile.postingDays || ['Daily'];
 
   const missedReels = allReels
@@ -21874,20 +21897,26 @@ async function rescheduleMissedPosts() {
   if (missedReels.length === 0) return { rescheduledCount: 0, totalMissed: 0 };
 
   const missedIds = new Set(missedReels.map((reel) => reel.id));
-  const counts = countPostsByDate(allReels.filter((reel) => reel.scheduled_date >= todayStr), missedIds);
-  const slots = pickPostingSlots(getSystemDate(), missedReels.length, postingDays, cap, counts);
+  const future = allReels.filter((reel) => reel.scheduled_date >= todayStr);
   const now = new Date().toISOString();
-  const moved = missedReels.map((reel, index) => ({ ...reel, scheduled_date: slots[index] || todayStr, date_set_by_user: false, updated_at: now, rescheduled_at: now }));
+  const moved = [];
+  ['main', 'trial'].forEach((kind) => {
+    const ofKind = missedReels.filter((reel) => reelKind(reel) === kind);
+    if (!ofKind.length) return;
+    const counts = countPostsByDate(future, missedIds, kind);
+    const slots = pickPostingSlots(getSystemDate(), ofKind.length, postingDays, getDailyCap(profile, kind), counts);
+    ofKind.forEach((reel, index) => moved.push({ ...reel, scheduled_date: slots[index] || todayStr, date_set_by_user: false, updated_at: now, rescheduled_at: now }));
+  });
   await db.saveScheduledReels(moved);
   return { rescheduledCount: moved.length, totalMissed: missedReels.length };
 }
 
-/** Next free slot for one new reel, on or after `fromDate`. */
-async function nextFreeSlot(fromDate, extraCounts = {}) {
+/** Next free slot for one new reel of `kind` ('main' or 'trial'), on or after `fromDate`. */
+async function nextFreeSlot(fromDate, kind, extraCounts = {}) {
   const [profile, reels] = await Promise.all([db.getProfile(), db.getScheduledReels()]);
-  const counts = countPostsByDate(reels);
+  const counts = countPostsByDate(reels, new Set(), kind);
   Object.entries(extraCounts).forEach(([date, n]) => { counts[date] = (counts[date] || 0) + n; });
-  return pickPostingSlots(fromDate, 1, profile.postingDays || ['Daily'], getDailyCap(profile), counts)[0];
+  return pickPostingSlots(fromDate, 1, profile.postingDays || ['Daily'], getDailyCap(profile, kind), counts)[0];
 }
 
 /**
@@ -21901,7 +21930,7 @@ async function scheduleAcceptedScript(script, reelType = 'trial') {
   if (duplicate) return duplicate;
 
   const now = new Date().toISOString();
-  const date = await nextFreeSlot(getSystemDate());
+  const date = await nextFreeSlot(getSystemDate(), reelType === 'main' ? 'main' : 'trial');
   const newReel = {
     id: uuidv4(),
     script_id: script.id,
@@ -21925,7 +21954,7 @@ async function scheduleAcceptedScript(script, reelType = 'trial') {
   // A mirrored trial is a separate reel, placed a couple of days after its
   // parent so it can reach a fresh audience.
   if (reelType === 'trial' && profile.enableMirroredTrialWorkflow === true && profile.enableTrialReelWorkflow !== false) {
-    const mirrorDate = await nextFreeSlot(shiftDate(date, 2), { [date]: 1 });
+    const mirrorDate = await nextFreeSlot(shiftDate(date, 2), 'trial', { [date]: 1 });
     reelsToSave.push({
       ...newReel,
       id: uuidv4(),
@@ -21946,9 +21975,9 @@ async function mirrorFutureTrialReels() {
   const [profile, reels] = await Promise.all([db.getProfile(), db.getScheduledReels()]);
   const today = formatDateForInput(getSystemDate());
   const now = new Date().toISOString();
-  const cap = getDailyCap(profile);
+  const cap = getDailyCap(profile, 'trial');
   const postingDays = profile.postingDays || ['Daily'];
-  const counts = countPostsByDate(reels);
+  const counts = countPostsByDate(reels, new Set(), 'trial');
   const mirrored = new Set(reels.filter((reel) => reel.is_mirrored_trial).map((reel) => reel.parent_trial_reel_id));
   const mirrors = reels.filter((reel) => (
     reel.is_trial_reel && !reel.is_mirrored_trial && !reel.is_main_reel && !mirrored.has(reel.id) &&
@@ -21976,17 +22005,11 @@ async function mirrorFutureTrialReels() {
 
 /**
  * Adds a hand-written script on the exact date the doctor chose. The date is
- * remembered as hand-picked, so tidying the schedule leaves it alone.
+ * remembered as hand-picked, so tidying the schedule leaves it alone. The
+ * daily limits only steer automatic scheduling, so a hand-placed script is
+ * always allowed, even on a day that is already full.
  */
 async function scheduleManualScript({ title, script, scheduledDate, cta = '' }) {
-  const profile = await db.getProfile();
-  const existingReels = await db.getScheduledReels();
-  const cap = getDailyCap(profile);
-  const postsOnDate = countPostsByDate(existingReels)[scheduledDate] || 0;
-  if (postsOnDate >= cap) {
-    throw new Error(`This day already has the ${cap}-post limit. Choose another date.`);
-  }
-
   const now = new Date().toISOString();
   const newReel = {
     id: uuidv4(),
@@ -22021,7 +22044,7 @@ async function promoteToMainReel(trialReelId) {
   if (!reel) throw new Error('Reel not found');
 
   const today = formatDateForInput(getSystemDate());
-  const mainReelDate = await nextFreeSlot(shiftDate(today, 3));
+  const mainReelDate = await nextFreeSlot(shiftDate(today, 3), 'main');
   const now = new Date().toISOString();
 
   const mainReel = {
@@ -25159,17 +25182,16 @@ const ScheduleView = {
           showToast(reel.is_locked ? 'Unpin this date before moving the post.' : 'Posted items cannot be rescheduled.', 'info');
           return;
         }
-        const dailyLimit = getDailyCap(profile);
-        if ((reelsByDate[newDate] || []).length >= dailyLimit) {
-          showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
-          return;
-        }
+        // Hand-placed dates are always allowed; the daily limits only steer auto-scheduling.
+        const kind = reelKind(reel);
+        const sameKindThatDay = (reelsByDate[newDate] || []).filter((other) => other.id !== reel.id && reelKind(other) === kind).length;
+        const overLimit = sameKindThatDay >= getDailyCap(profile, kind);
         reel.scheduled_date = newDate;
         reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
-        showToast(`Moved to ${formatDate(newDate)}.`, 'success');
+        showToast(overLimit ? `Moved to ${formatDate(newDate)}. That day is now above your ${kind} reel limit, which is fine for a date you pick.` : `Moved to ${formatDate(newDate)}.`, 'success');
         ScheduleView.render(container, navigateTo, openModal);
       });
     });
@@ -25424,18 +25446,15 @@ const ScheduleView = {
           return;
         }
         const profile = await db.getProfile();
-        const dailyLimit = getDailyCap(profile);
-        const postsOnNewDate = countPostsByDate(await db.getScheduledReels(), new Set([reel.id]))[newDate] || 0;
-        if (postsOnNewDate >= dailyLimit) {
-          showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
-          return;
-        }
+        const kind = reelKind(reel);
+        const postsOnNewDate = countPostsByDate(await db.getScheduledReels(), new Set([reel.id]), kind)[newDate] || 0;
+        const overLimit = postsOnNewDate >= getDailyCap(profile, kind);
         reel.scheduled_date = newDate;
         reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
-        showToast(`Rescheduled for ${formatDate(newDate)}.`, 'success');
+        showToast(overLimit ? `Rescheduled for ${formatDate(newDate)}. That day is now above your ${kind} reel limit, which is fine for a date you pick.` : `Rescheduled for ${formatDate(newDate)}.`, 'success');
         modalOverlay.classList.add('hidden');
         ScheduleView.render(document.getElementById('view-container'), navigateTo, openModal);
       });
@@ -26295,7 +26314,7 @@ const SettingsView = {
           <section class="card settings-card">
             ${cardHead('🗓️', 'Auto-schedule', 'New scripts reshuffle automatically. Pinned, filmed, posted, and main reels stay exactly where they are.')}
             <div class="form-group"><label class="form-label" for="setting-posting-days">Schedule on</label><select id="setting-posting-days" class="form-select"><option value="daily" ${!profile.postingDays || profile.postingDays.includes('Daily') ? 'selected' : ''}>Every calendar day</option><option value="weekdays" ${profile.postingDays?.join(',') === 'Mon,Tue,Wed,Thu,Fri' ? 'selected' : ''}>Weekdays only</option><option value="mwf" ${profile.postingDays?.join(',') === 'Mon,Wed,Fri' ? 'selected' : ''}>Monday, Wednesday & Friday</option></select></div>
-            <div class="form-group"><label class="form-label" for="setting-max-posts">Maximum posts per day</label><select id="setting-max-posts" class="form-select"><option value="1" ${profile.maxPostsPerDay === 1 ? 'selected' : ''}>1 post</option><option value="2" ${profile.maxPostsPerDay === 2 ? 'selected' : ''}>2 posts</option><option value="3" ${!profile.maxPostsPerDay || profile.maxPostsPerDay === 3 ? 'selected' : ''}>3 posts</option></select><p class="settings-helper">New reels take the next free day. Each week gets one post per day first; a second or third post on a day is used only when the week is full.</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-resprinkle-now">Tidy unpinned reels</button><button class="btn btn-primary btn-sm" id="btn-save-sprinkle-settings">Save</button></div>
+            <div class="form-group"><label class="form-label" for="setting-max-main">Main reels per day</label><select id="setting-max-main" class="form-select"><option value="1" ${getDailyCap(profile, 'main') === 1 ? 'selected' : ''}>1 reel</option><option value="2" ${getDailyCap(profile, 'main') === 2 ? 'selected' : ''}>2 reels</option><option value="3" ${getDailyCap(profile, 'main') === 3 ? 'selected' : ''}>3 reels</option></select></div><div class="form-group"><label class="form-label" for="setting-max-trial">Trial reels per day</label><select id="setting-max-trial" class="form-select"><option value="1" ${getDailyCap(profile, 'trial') === 1 ? 'selected' : ''}>1 reel</option><option value="2" ${getDailyCap(profile, 'trial') === 2 ? 'selected' : ''}>2 reels</option><option value="3" ${getDailyCap(profile, 'trial') === 3 ? 'selected' : ''}>3 reels</option></select><p class="settings-helper">Main and trial reels each have their own daily limit. New reels take the next free day; each week gets one per day first, and a second or third is used only when the week is full. A date you pick yourself is always allowed, even past these limits.</p></div><div class="settings-card-actions"><button class="btn btn-secondary btn-sm" id="btn-resprinkle-now">Tidy unpinned reels</button><button class="btn btn-primary btn-sm" id="btn-save-sprinkle-settings">Save</button></div>
           </section>
 
           <section class="card settings-card">
@@ -26447,7 +26466,7 @@ const SettingsView = {
       showToast('Default writing instructions restored.', 'success');
     });
 
-    const saveSchedule = async (andRespace = false) => { const postingDayOptions = { daily: ['Daily'], weekdays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], mwf: ['Mon', 'Wed', 'Fri'] }; await saveProfile({ postingDays: postingDayOptions[document.getElementById('setting-posting-days').value], maxPostsPerDay: Number(document.getElementById('setting-max-posts').value), schedulerVersion: 2 }); const result = await recalculateFutureSchedule(); showToast(andRespace ? `Tidied ${result.updatedCount} unpinned reels.` : 'Schedule settings saved and unpinned reels re-spaced.', 'success'); };
+    const saveSchedule = async (andRespace = false) => { const postingDayOptions = { daily: ['Daily'], weekdays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], mwf: ['Mon', 'Wed', 'Fri'] }; await saveProfile({ postingDays: postingDayOptions[document.getElementById('setting-posting-days').value], maxMainPerDay: Number(document.getElementById('setting-max-main').value), maxTrialPerDay: Number(document.getElementById('setting-max-trial').value), schedulerVersion: 2 }); const result = await recalculateFutureSchedule(); showToast(andRespace ? `Tidied ${result.updatedCount} unpinned reels.` : 'Schedule settings saved and unpinned reels re-spaced.', 'success'); };
     document.getElementById('btn-save-sprinkle-settings')?.addEventListener('click', () => saveSchedule(false));
     document.getElementById('btn-resprinkle-now')?.addEventListener('click', () => saveSchedule(true));
     document.getElementById('setting-enable-filming')?.addEventListener('change', (event) => saveProfile({ enableFilmingWorkflow: event.target.checked }, event.target.checked ? 'Filming workflow enabled.' : 'Filming workflow disabled.'));
@@ -27960,11 +27979,83 @@ function liteAddOwnIdea(title, specialty) {
   return idea;
 }
 
+/**
+ * Picks a starter set: the doctor's own ideas first, then bank questions dealt
+ * round-robin by video format so the week isn't five talking heads in a row.
+ */
 function litePickIdeas(specialty, count, exclude = []) {
   const { mine, bank } = liteGetIdeas(specialty);
   const fresh = (list) => list.filter((idea) => idea.status !== 'used' && !exclude.includes(idea.id));
-  const shuffled = fresh(bank).sort(() => Math.random() - 0.5);
-  return [...fresh(mine), ...shuffled].slice(0, count).map((idea) => idea.id);
+  const byFormat = new Map();
+  fresh(bank).sort(() => Math.random() - 0.5).forEach((idea) => {
+    const key = idea.format || 'Talking Head';
+    if (!byFormat.has(key)) byFormat.set(key, []);
+    byFormat.get(key).push(idea);
+  });
+  const piles = [...byFormat.values()].sort(() => Math.random() - 0.5);
+  const mixed = [];
+  while (piles.some((pile) => pile.length)) piles.forEach((pile) => { if (pile.length) mixed.push(pile.shift()); });
+  return [...fresh(mine), ...mixed].slice(0, count).map((idea) => idea.id);
+}
+
+/** A short, honest "why I picked this" line for an idea the app chose. */
+function litePickReason(idea, picked) {
+  if (idea.isUserCreated) return 'from your own list';
+  const format = idea.format || 'Talking Head';
+  const sameFormatBefore = picked.slice(0, picked.indexOf(idea)).some((other) => (other.format || 'Talking Head') === format);
+  if (!sameFormatBefore && format !== 'Talking Head') return `adds a ${format.toLowerCase()} to the mix`;
+  if (/\?$/.test(idea.title) && idea.title.length < 60) return 'a quick one patients ask often';
+  return 'a common patient question';
+}
+
+/* ---------- the assistant at work ---------- */
+
+const LITE_REDUCED_MOTION = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+const liteWait = (ms) => new Promise((resolve) => setTimeout(resolve, LITE_REDUCED_MOTION ? Math.min(ms, 120) : ms));
+
+/**
+ * Shows the assistant working through a short list of steps, ticking each one
+ * off, inside `container`. Resolves when the last step is done.
+ */
+async function liteThink(container, { title, steps, stepMs = 520 }) {
+  container.innerHTML = `
+    <div class="lite-page">
+      <section class="lite-think" role="status" aria-live="polite">
+        <div class="lite-orb" aria-hidden="true"><span></span></div>
+        <h2>${escapeHtml(title)}</h2>
+        <ul class="lite-think-steps">${steps.map((step) => `<li><span class="lite-think-dot" aria-hidden="true"></span><span>${escapeHtml(step)}</span></li>`).join('')}</ul>
+      </section>
+    </div>`;
+  window.scrollTo(0, 0);
+  const items = [...container.querySelectorAll('.lite-think-steps li')];
+  for (const item of items) {
+    item.classList.add('on');
+    await liteWait(stepMs + Math.round(Math.random() * 180));
+    item.classList.remove('on');
+    item.classList.add('done');
+  }
+  await liteWait(260);
+}
+
+/** A small note from the assistant, used wherever the app did something on the doctor's behalf. */
+function liteNote(html, extraClass = '') {
+  return `<div class="lite-note ${extraClass}"><span class="lite-note-avatar" aria-hidden="true">✦</span><div class="lite-note-text">${html}</div></div>`;
+}
+
+/**
+ * Orders new scripts so neighbouring posts differ in format where possible,
+ * and says why each one landed where it did.
+ */
+function liteArrange(parsed) {
+  const remaining = [...parsed];
+  const ordered = [];
+  while (remaining.length) {
+    const last = ordered[ordered.length - 1];
+    let idx = last ? remaining.findIndex((item) => item.format !== last.format) : 0;
+    if (idx === -1) idx = 0;
+    ordered.push(remaining.splice(idx, 1)[0]);
+  }
+  return ordered;
 }
 
 /* ---------- the ChatGPT trip ---------- */
@@ -28074,7 +28165,8 @@ function liteFreeSlots(profile, reels, count, fromDate) {
     .slice(0, count);
 }
 
-async function liteSaveScripts(parsed, trip) {
+async function liteSaveScripts(unordered, trip) {
+  const parsed = liteArrange(unordered);
   const profile = await db.getProfile();
   const reels = await db.getScheduledReels();
   const tomorrow = formatDateForInput(new Date(liteParseDate(liteToday()).getTime() + 86400000));
@@ -28104,7 +28196,13 @@ async function liteSaveScripts(parsed, trip) {
       created_via: 'lite', created_at: now, updated_at: now
     };
     await db.saveScheduledReel(reel);
-    created.push(reel);
+    const previous = parsed[i - 1];
+    const why = i === 0
+      ? 'your next free posting day'
+      : previous && previous.format !== item.format
+        ? `a ${String(item.format).toLowerCase()} after a ${String(previous.format).toLowerCase()}, so your feed stays varied`
+        : 'keeps your posting rhythm steady';
+    created.push({ ...reel, lite_why: why });
   }
 
   const ideaIds = [...new Set(parsed.map((item) => item.idea?.id).filter(Boolean))];
@@ -28211,7 +28309,6 @@ const LiteApp = {
 
   async renderHome(main, profile) {
     const moved = await liteRollForwardMissed();
-    if (moved.length) showToast(`Moved ${moved.length === 1 ? 'a missed post' : `${moved.length} missed posts`} to the next free day.`, 'info', 4500);
 
     const reels = (await db.getScheduledReels()).filter((reel) => reel.status !== 'archived');
     const today = liteToday();
@@ -28231,6 +28328,12 @@ const LiteApp = {
     const summary = summaryBits.length ? `You have ${summaryBits.join(' and ')}.` : 'Your calendar is clear. Let’s line up some posts.';
 
     let html = `<section class="lite-hello"><h1>${liteGreeting(profile.name)}</h1><p>${summary}</p></section>`;
+    if (moved.length) {
+      const first = moved[0];
+      html += liteNote(moved.length === 1
+        ? `<strong>${escapeHtml(first.title)}</strong> wasn’t filmed in time, so I moved it to <strong>${escapeHtml(liteDayLabel(first.scheduled_date))}</strong>. Nothing else changed.`
+        : `${moved.length} posts weren’t filmed in time, so I moved them to your next free days, starting <strong>${escapeHtml(liteDayLabel(first.scheduled_date))}</strong>.`);
+    }
 
     if (trip) {
       const n = trip.ideas.length;
@@ -28269,7 +28372,7 @@ const LiteApp = {
         <section class="lite-card lite-card-cta">
           <div class="lite-card-kicker">${upcoming.length ? 'Running low' : 'Let’s get started'}</div>
           <h2>${upcoming.length ? `Your plan runs out after ${escapeHtml(liteDayLabel(last.scheduled_date))}` : 'Fill your week in about 5 minutes'}</h2>
-          <p>I’ll pick ${freq.perWeek} ideas your patients are asking about. You send them to ChatGPT once, and I schedule the scripts.</p>
+          <p>I’ll pick ${freq.perWeek} ideas your patients are asking about and mix the formats. You send them to ChatGPT once, and I arrange the scripts on your calendar.</p>
           <div class="lite-actions"><button class="lite-btn lite-btn-primary" data-act="pick-week">Line up ${freq.perWeek} posts →</button></div>
         </section>`;
     }
@@ -28352,6 +28455,7 @@ const LiteApp = {
           this.pinned = [...this.selected];
           this.pickedBanner = true;
           this.ideaView = 'fresh';
+          this.thinkBeforeIdeas = true;
           this.go('ideas');
         }
       });
@@ -28363,6 +28467,15 @@ const LiteApp = {
   renderIdeas(main, profile) {
     const specialty = liteMatchSpecialty(profile.specialty);
     const { mine, bank } = liteGetIdeas(specialty);
+    if (this.thinkBeforeIdeas) {
+      this.thinkBeforeIdeas = false;
+      const fresh = [...mine, ...bank].filter((idea) => idea.status !== 'used').length;
+      liteThink(main, {
+        title: `Picking ${this.selected.length} ideas for you…`,
+        steps: [`Looking through ${fresh} ${specialty} patient questions`, 'Skipping ones you’ve already scripted', mine.some((idea) => idea.status !== 'used') ? 'Putting your own ideas first' : 'Mixing video formats so the week feels varied', 'Lining them up for your posting days']
+      }).then(() => { if (this.tab === 'ideas') this.renderIdeas(main, profile); });
+      return;
+    }
     const visible = (list) => list.filter((idea) => (this.ideaView === 'done' ? idea.status === 'used' : idea.status !== 'used'));
     const pinnedIdeas = this.ideaView === 'fresh' ? this.pinned.map((id) => [...mine, ...bank].find((idea) => idea.id === id)).filter((idea) => idea && idea.status !== 'used' && idea.status !== 'trashed') : [];
     const notPinned = (idea) => !pinnedIdeas.includes(idea);
@@ -28374,18 +28487,19 @@ const LiteApp = {
     const card = (idea) => {
       const on = this.selected.includes(idea.id);
       const done = idea.status === 'used';
+      const reason = this.pickedBanner && pinnedIdeas.includes(idea) ? litePickReason(idea, pinnedIdeas) : '';
       return `
         <div class="lite-idea ${on ? 'selected' : ''} ${done ? 'done' : ''}" data-idea="${escapeHtml(idea.id)}">
           <button class="lite-idea-main" data-toggle="${escapeHtml(idea.id)}" ${done ? 'disabled' : ''} aria-pressed="${on}">
             <span class="lite-check" aria-hidden="true">${done ? '✓' : on ? '✓' : ''}</span>
-            <span class="lite-idea-text"><span class="lite-idea-title">${escapeHtml(idea.title)}</span>${idea.format ? `<span class="lite-idea-meta">${escapeHtml(idea.format)}</span>` : done ? '<span class="lite-idea-meta">Already scripted</span>' : ''}</span>
+            <span class="lite-idea-text"><span class="lite-idea-title">${escapeHtml(idea.title)}</span>${idea.format ? `<span class="lite-idea-meta">${escapeHtml(idea.format)}${reason ? ` · <span class="lite-why">✦ ${escapeHtml(reason)}</span>` : ''}</span>` : done ? '<span class="lite-idea-meta">Already scripted</span>' : reason ? `<span class="lite-idea-meta"><span class="lite-why">✦ ${escapeHtml(reason)}</span></span>` : ''}</span>
           </button>
           ${done ? '' : `<button class="lite-idea-x" data-trash="${escapeHtml(idea.id)}" aria-label="Not for me" title="Not for me">×</button>`}
         </div>`;
     };
 
     const banner = this.pickedBanner && this.selected.length
-      ? `<div class="lite-banner">✨ I picked ${this.selected.length} ideas to start. Swap any you don’t like, then tap <strong>Write scripts</strong>.</div>` : '';
+      ? liteNote(`I picked ${this.selected.length} ideas and mixed the formats so your week doesn’t repeat itself. Tap × on any you don’t like and I’ll swap in another, then tap <strong>Write scripts</strong>.`) : '';
 
     main.innerHTML = `
       <div class="lite-page lite-page-ideas">
@@ -28431,6 +28545,7 @@ const LiteApp = {
       this.selected = litePickIdeas(specialty, liteFrequency(profile).perWeek);
       this.pinned = [...this.selected];
       this.pickedBanner = true;
+      this.thinkBeforeIdeas = true;
       rerender();
     });
     main.querySelectorAll('[data-toggle]').forEach((btn) => btn.addEventListener('click', () => {
@@ -28451,6 +28566,7 @@ const LiteApp = {
         const swap = litePickIdeas(specialty, 1, this.selected);
         this.selected.push(...swap);
         this.pinned.push(...swap);
+        if (swap.length) showToast('Swapped in a different idea.', 'info');
       }
       rerender();
     }));
@@ -28528,14 +28644,22 @@ const LiteApp = {
         </ol>
       </div>`;
 
+    let importing = false;
     const tryImport = (text) => {
+      if (importing) return;
       const errorBox = main.querySelector('#lite-paste-error');
       try {
         const parsed = liteParseReply(text, trip);
+        importing = true;
         errorBox.classList.add('hidden');
         const next = { ...liteGetTrip(), parsed, stage: 'review' };
         liteSaveTrip(next);
-        this.renderReview(main, profile, next);
+        const withCaption = parsed.filter((item) => item.caption).length;
+        liteThink(main, {
+          title: 'Reading ChatGPT’s reply…',
+          steps: [`Found ${parsed.length} ${parsed.length === 1 ? 'script' : 'scripts'}`, 'Matching each one to its patient question', 'Checking hooks and closing lines', withCaption === parsed.length ? 'Captions are all there' : `Captions found for ${withCaption} of ${parsed.length}`],
+          stepMs: 420
+        }).then(() => this.renderReview(main, profile, next));
       } catch (error) {
         const fix = 'Please send the complete JSON again in one code block.';
         errorBox.innerHTML = `<strong>Hmm, that didn’t work.</strong> ${escapeHtml(error.message)}<button class="lite-btn lite-btn-ghost lite-btn-sm" id="lite-copy-fix">Copy a message for ChatGPT</button>`;
@@ -28732,7 +28856,15 @@ const LiteApp = {
   },
 
   async finishTrip(main, parsed, trip) {
-    const created = await liteSaveScripts(parsed, trip);
+    const profile = await db.getProfile();
+    const freq = liteFrequency(profile);
+    const [created] = await Promise.all([
+      liteSaveScripts(parsed, trip),
+      liteThink(main, {
+        title: `Arranging ${parsed.length} ${parsed.length === 1 ? 'post' : 'posts'} on your calendar…`,
+        steps: [`Reading your ${parsed.length} ${parsed.length === 1 ? 'script' : 'scripts'}`, 'Spacing out similar formats so no two feel the same back to back', `Finding your next free days (${freq.label.toLowerCase()})`, 'Attaching a caption to each post']
+      })
+    ]);
     liteSaveTrip(null);
     const missing = trip.ideas.length - created.length;
     main.innerHTML = `
@@ -28740,7 +28872,7 @@ const LiteApp = {
         <div class="lite-burst" aria-hidden="true">✨</div>
         <h1>Done! ${created.length} ${created.length === 1 ? 'post is' : 'posts are'} scheduled.</h1>
         <p>Scripts and captions are ready. I’ll show you what to film on the day.${missing > 0 ? ` (${missing} ${missing === 1 ? 'idea wasn’t' : 'ideas weren’t'} scripted this time. ${missing === 1 ? 'It stays' : 'They stay'} in your idea list.)` : ''}</p>
-        <div class="lite-list lite-list-reveal">${created.map((reel, index) => this.rowHtml(reel).replace('class="lite-row"', `class="lite-row" style="animation-delay:${index * 90}ms"`)).join('')}</div>
+        <div class="lite-list lite-list-reveal">${created.map((reel, index) => `<div class="lite-placed" style="animation-delay:${index * 110}ms">${this.rowHtml(reel)}${reel.lite_why ? `<p class="lite-why lite-placed-why">✦ ${escapeHtml(liteDayLabel(reel.scheduled_date))}: ${escapeHtml(reel.lite_why)}</p>` : ''}</div>`).join('')}</div>
         <div class="lite-actions lite-actions-center">
           <button class="lite-btn lite-btn-secondary" id="lite-done-cal">See calendar</button>
           <button class="lite-btn lite-btn-primary" id="lite-done-home">Back to home</button>
@@ -28837,8 +28969,10 @@ const LiteApp = {
           body.querySelector('#ls-edit').addEventListener('click', edit);
           body.querySelector('#ls-date').addEventListener('change', async (event) => {
             if (!event.target.value) return;
-            await db.saveScheduledReel({ ...reel, scheduled_date: event.target.value, updated_at: new Date().toISOString() });
-            showToast(`Moved to ${liteDayLabel(event.target.value)}.`, 'success');
+            const newDate = event.target.value;
+            const sameDay = (await db.getScheduledReels()).filter((other) => other.id !== reel.id && other.status !== 'archived' && other.scheduled_date === newDate).length;
+            await db.saveScheduledReel({ ...reel, scheduled_date: newDate, date_set_by_user: true, updated_at: new Date().toISOString() });
+            showToast(sameDay ? `Moved to ${liteDayLabel(newDate)}. You’ll have ${sameDay + 1} posts that day, and that’s fine.` : `Moved to ${liteDayLabel(newDate)}.`, 'success');
             close();
             this.go(this.tab);
           });
@@ -28918,7 +29052,7 @@ const LiteApp = {
           const name = body.querySelector('#lst-name').value.trim();
           await db.saveProfile({
             ...latest, name, specialty: body.querySelector('#lst-specialty').value, language: body.querySelector('#lst-language').value,
-            reelLength: body.querySelector('#lst-length').value, litePostsPerWeek: chosen.perWeek, postingDays: chosen.days, maxPostsPerDay: 1
+            reelLength: body.querySelector('#lst-length').value, litePostsPerWeek: chosen.perWeek, postingDays: chosen.days
           });
           localStorage.setItem('ideamate_specialty', body.querySelector('#lst-specialty').value);
           const sideName = document.getElementById('sidebar-dr-name');
@@ -28990,7 +29124,7 @@ const LiteApp = {
       const { bank } = liteGetIdeas(draft.specialty);
       box.innerHTML = `
         <div class="lite-onboard-card">
-          <div class="lite-searching" id="lob-searching"><span class="lite-spinner"></span>Looking through what ${escapeHtml(draft.specialty)} patients ask…</div>
+          <div id="lob-searching"></div>
           <div id="lob-found" class="lite-found hidden">
             <p class="lite-eyebrow">Found them</p>
             <h1>${bank.length} questions your patients are asking.</h1>
@@ -29001,10 +29135,15 @@ const LiteApp = {
             <button class="lite-btn lite-btn-primary lite-btn-lg" id="lob-go">Pick my first week →</button>
           </div>
         </div>`;
-      setTimeout(() => {
-        box.querySelector('#lob-searching')?.classList.add('hidden');
+      const searching = box.querySelector('#lob-searching');
+      liteThink(searching, {
+        title: `Getting to know ${draft.specialty}…`,
+        steps: [`Opening the ${draft.specialty} question bank`, 'Sorting by what patients ask most', 'Setting aside a starter set for you'],
+        stepMs: 420
+      }).then(() => {
+        searching.classList.add('hidden');
         box.querySelector('#lob-found')?.classList.remove('hidden');
-      }, 1300);
+      });
       box.querySelectorAll('[data-per]').forEach((btn) => btn.addEventListener('click', () => {
         draft.perWeek = Number(btn.dataset.per);
         box.querySelectorAll('[data-per]').forEach((b) => b.classList.toggle('active', b === btn));
@@ -29018,7 +29157,7 @@ const LiteApp = {
       await db.saveProfile({
         ...latest, name: draft.name, specialty: draft.specialty, phone: draft.phone, language: draft.language, audience: latest.audience || 'Patients',
         reelLength: LITE_LENGTHS.includes(latest.reelLength) ? latest.reelLength : '40s', litePostsPerWeek: chosen.perWeek,
-        postingDays: chosen.days, maxPostsPerDay: 1, appMode: 'lite', onboarded: true, tutorialSeen: true
+        postingDays: chosen.days, appMode: 'lite', onboarded: true, tutorialSeen: true
       });
       localStorage.setItem('ideamate_specialty', draft.specialty);
       localStorage.setItem('ideamate_welcome_seen_v2', '1');

@@ -6,7 +6,7 @@
 
 import { db } from '../db.js';
 import { getFormatById } from '../formats.js';
-import { recalculateFutureSchedule, getDailyCap, countPostsByDate } from '../scheduler.js';
+import { recalculateFutureSchedule, getDailyCap, countPostsByDate, reelKind } from '../scheduler.js';
 import { isEditServiceEnabled } from '../editService.js';
 import { formatDate, formatFullDate, formatDateForInput, showToast, escapeHtml, getSystemDate } from '../utils.js';
 
@@ -201,17 +201,16 @@ export const ScheduleView = {
           showToast(reel.is_locked ? 'Unpin this date before moving the post.' : 'Posted items cannot be rescheduled.', 'info');
           return;
         }
-        const dailyLimit = getDailyCap(profile);
-        if ((reelsByDate[newDate] || []).length >= dailyLimit) {
-          showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
-          return;
-        }
+        // Hand-placed dates are always allowed; the daily limits only steer auto-scheduling.
+        const kind = reelKind(reel);
+        const sameKindThatDay = (reelsByDate[newDate] || []).filter((other) => other.id !== reel.id && reelKind(other) === kind).length;
+        const overLimit = sameKindThatDay >= getDailyCap(profile, kind);
         reel.scheduled_date = newDate;
         reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
-        showToast(`Moved to ${formatDate(newDate)}.`, 'success');
+        showToast(overLimit ? `Moved to ${formatDate(newDate)}. That day is now above your ${kind} reel limit, which is fine for a date you pick.` : `Moved to ${formatDate(newDate)}.`, 'success');
         ScheduleView.render(container, navigateTo, openModal);
       });
     });
@@ -466,18 +465,15 @@ export const ScheduleView = {
           return;
         }
         const profile = await db.getProfile();
-        const dailyLimit = getDailyCap(profile);
-        const postsOnNewDate = countPostsByDate(await db.getScheduledReels(), new Set([reel.id]))[newDate] || 0;
-        if (postsOnNewDate >= dailyLimit) {
-          showToast(`This day already has the ${dailyLimit}-post limit. Choose another date.`, 'info');
-          return;
-        }
+        const kind = reelKind(reel);
+        const postsOnNewDate = countPostsByDate(await db.getScheduledReels(), new Set([reel.id]), kind)[newDate] || 0;
+        const overLimit = postsOnNewDate >= getDailyCap(profile, kind);
         reel.scheduled_date = newDate;
         reel.date_set_by_user = true;
         reel.rescheduled_at = new Date().toISOString();
         reel.updated_at = new Date().toISOString();
         await db.saveScheduledReel(reel);
-        showToast(`Rescheduled for ${formatDate(newDate)}.`, 'success');
+        showToast(overLimit ? `Rescheduled for ${formatDate(newDate)}. That day is now above your ${kind} reel limit, which is fine for a date you pick.` : `Rescheduled for ${formatDate(newDate)}.`, 'success');
         modalOverlay.classList.add('hidden');
         ScheduleView.render(document.getElementById('view-container'), navigateTo, openModal);
       });

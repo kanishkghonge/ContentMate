@@ -187,11 +187,83 @@ function liteAddOwnIdea(title, specialty) {
   return idea;
 }
 
+/**
+ * Picks a starter set: the doctor's own ideas first, then bank questions dealt
+ * round-robin by video format so the week isn't five talking heads in a row.
+ */
 function litePickIdeas(specialty, count, exclude = []) {
   const { mine, bank } = liteGetIdeas(specialty);
   const fresh = (list) => list.filter((idea) => idea.status !== 'used' && !exclude.includes(idea.id));
-  const shuffled = fresh(bank).sort(() => Math.random() - 0.5);
-  return [...fresh(mine), ...shuffled].slice(0, count).map((idea) => idea.id);
+  const byFormat = new Map();
+  fresh(bank).sort(() => Math.random() - 0.5).forEach((idea) => {
+    const key = idea.format || 'Talking Head';
+    if (!byFormat.has(key)) byFormat.set(key, []);
+    byFormat.get(key).push(idea);
+  });
+  const piles = [...byFormat.values()].sort(() => Math.random() - 0.5);
+  const mixed = [];
+  while (piles.some((pile) => pile.length)) piles.forEach((pile) => { if (pile.length) mixed.push(pile.shift()); });
+  return [...fresh(mine), ...mixed].slice(0, count).map((idea) => idea.id);
+}
+
+/** A short, honest "why I picked this" line for an idea the app chose. */
+function litePickReason(idea, picked) {
+  if (idea.isUserCreated) return 'from your own list';
+  const format = idea.format || 'Talking Head';
+  const sameFormatBefore = picked.slice(0, picked.indexOf(idea)).some((other) => (other.format || 'Talking Head') === format);
+  if (!sameFormatBefore && format !== 'Talking Head') return `adds a ${format.toLowerCase()} to the mix`;
+  if (/\?$/.test(idea.title) && idea.title.length < 60) return 'a quick one patients ask often';
+  return 'a common patient question';
+}
+
+/* ---------- the assistant at work ---------- */
+
+const LITE_REDUCED_MOTION = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+const liteWait = (ms) => new Promise((resolve) => setTimeout(resolve, LITE_REDUCED_MOTION ? Math.min(ms, 120) : ms));
+
+/**
+ * Shows the assistant working through a short list of steps, ticking each one
+ * off, inside `container`. Resolves when the last step is done.
+ */
+async function liteThink(container, { title, steps, stepMs = 520 }) {
+  container.innerHTML = `
+    <div class="lite-page">
+      <section class="lite-think" role="status" aria-live="polite">
+        <div class="lite-orb" aria-hidden="true"><span></span></div>
+        <h2>${escapeHtml(title)}</h2>
+        <ul class="lite-think-steps">${steps.map((step) => `<li><span class="lite-think-dot" aria-hidden="true"></span><span>${escapeHtml(step)}</span></li>`).join('')}</ul>
+      </section>
+    </div>`;
+  window.scrollTo(0, 0);
+  const items = [...container.querySelectorAll('.lite-think-steps li')];
+  for (const item of items) {
+    item.classList.add('on');
+    await liteWait(stepMs + Math.round(Math.random() * 180));
+    item.classList.remove('on');
+    item.classList.add('done');
+  }
+  await liteWait(260);
+}
+
+/** A small note from the assistant, used wherever the app did something on the doctor's behalf. */
+function liteNote(html, extraClass = '') {
+  return `<div class="lite-note ${extraClass}"><span class="lite-note-avatar" aria-hidden="true">✦</span><div class="lite-note-text">${html}</div></div>`;
+}
+
+/**
+ * Orders new scripts so neighbouring posts differ in format where possible,
+ * and says why each one landed where it did.
+ */
+function liteArrange(parsed) {
+  const remaining = [...parsed];
+  const ordered = [];
+  while (remaining.length) {
+    const last = ordered[ordered.length - 1];
+    let idx = last ? remaining.findIndex((item) => item.format !== last.format) : 0;
+    if (idx === -1) idx = 0;
+    ordered.push(remaining.splice(idx, 1)[0]);
+  }
+  return ordered;
 }
 
 /* ---------- the ChatGPT trip ---------- */
@@ -301,7 +373,8 @@ function liteFreeSlots(profile, reels, count, fromDate) {
     .slice(0, count);
 }
 
-async function liteSaveScripts(parsed, trip) {
+async function liteSaveScripts(unordered, trip) {
+  const parsed = liteArrange(unordered);
   const profile = await db.getProfile();
   const reels = await db.getScheduledReels();
   const tomorrow = formatDateForInput(new Date(liteParseDate(liteToday()).getTime() + 86400000));
@@ -331,7 +404,13 @@ async function liteSaveScripts(parsed, trip) {
       created_via: 'lite', created_at: now, updated_at: now
     };
     await db.saveScheduledReel(reel);
-    created.push(reel);
+    const previous = parsed[i - 1];
+    const why = i === 0
+      ? 'your next free posting day'
+      : previous && previous.format !== item.format
+        ? `a ${String(item.format).toLowerCase()} after a ${String(previous.format).toLowerCase()}, so your feed stays varied`
+        : 'keeps your posting rhythm steady';
+    created.push({ ...reel, lite_why: why });
   }
 
   const ideaIds = [...new Set(parsed.map((item) => item.idea?.id).filter(Boolean))];
@@ -438,7 +517,6 @@ export const LiteApp = {
 
   async renderHome(main, profile) {
     const moved = await liteRollForwardMissed();
-    if (moved.length) showToast(`Moved ${moved.length === 1 ? 'a missed post' : `${moved.length} missed posts`} to the next free day.`, 'info', 4500);
 
     const reels = (await db.getScheduledReels()).filter((reel) => reel.status !== 'archived');
     const today = liteToday();
@@ -458,6 +536,12 @@ export const LiteApp = {
     const summary = summaryBits.length ? `You have ${summaryBits.join(' and ')}.` : 'Your calendar is clear. Let’s line up some posts.';
 
     let html = `<section class="lite-hello"><h1>${liteGreeting(profile.name)}</h1><p>${summary}</p></section>`;
+    if (moved.length) {
+      const first = moved[0];
+      html += liteNote(moved.length === 1
+        ? `<strong>${escapeHtml(first.title)}</strong> wasn’t filmed in time, so I moved it to <strong>${escapeHtml(liteDayLabel(first.scheduled_date))}</strong>. Nothing else changed.`
+        : `${moved.length} posts weren’t filmed in time, so I moved them to your next free days, starting <strong>${escapeHtml(liteDayLabel(first.scheduled_date))}</strong>.`);
+    }
 
     if (trip) {
       const n = trip.ideas.length;
@@ -496,7 +580,7 @@ export const LiteApp = {
         <section class="lite-card lite-card-cta">
           <div class="lite-card-kicker">${upcoming.length ? 'Running low' : 'Let’s get started'}</div>
           <h2>${upcoming.length ? `Your plan runs out after ${escapeHtml(liteDayLabel(last.scheduled_date))}` : 'Fill your week in about 5 minutes'}</h2>
-          <p>I’ll pick ${freq.perWeek} ideas your patients are asking about. You send them to ChatGPT once, and I schedule the scripts.</p>
+          <p>I’ll pick ${freq.perWeek} ideas your patients are asking about and mix the formats. You send them to ChatGPT once, and I arrange the scripts on your calendar.</p>
           <div class="lite-actions"><button class="lite-btn lite-btn-primary" data-act="pick-week">Line up ${freq.perWeek} posts →</button></div>
         </section>`;
     }
@@ -579,6 +663,7 @@ export const LiteApp = {
           this.pinned = [...this.selected];
           this.pickedBanner = true;
           this.ideaView = 'fresh';
+          this.thinkBeforeIdeas = true;
           this.go('ideas');
         }
       });
@@ -590,6 +675,15 @@ export const LiteApp = {
   renderIdeas(main, profile) {
     const specialty = liteMatchSpecialty(profile.specialty);
     const { mine, bank } = liteGetIdeas(specialty);
+    if (this.thinkBeforeIdeas) {
+      this.thinkBeforeIdeas = false;
+      const fresh = [...mine, ...bank].filter((idea) => idea.status !== 'used').length;
+      liteThink(main, {
+        title: `Picking ${this.selected.length} ideas for you…`,
+        steps: [`Looking through ${fresh} ${specialty} patient questions`, 'Skipping ones you’ve already scripted', mine.some((idea) => idea.status !== 'used') ? 'Putting your own ideas first' : 'Mixing video formats so the week feels varied', 'Lining them up for your posting days']
+      }).then(() => { if (this.tab === 'ideas') this.renderIdeas(main, profile); });
+      return;
+    }
     const visible = (list) => list.filter((idea) => (this.ideaView === 'done' ? idea.status === 'used' : idea.status !== 'used'));
     const pinnedIdeas = this.ideaView === 'fresh' ? this.pinned.map((id) => [...mine, ...bank].find((idea) => idea.id === id)).filter((idea) => idea && idea.status !== 'used' && idea.status !== 'trashed') : [];
     const notPinned = (idea) => !pinnedIdeas.includes(idea);
@@ -601,18 +695,19 @@ export const LiteApp = {
     const card = (idea) => {
       const on = this.selected.includes(idea.id);
       const done = idea.status === 'used';
+      const reason = this.pickedBanner && pinnedIdeas.includes(idea) ? litePickReason(idea, pinnedIdeas) : '';
       return `
         <div class="lite-idea ${on ? 'selected' : ''} ${done ? 'done' : ''}" data-idea="${escapeHtml(idea.id)}">
           <button class="lite-idea-main" data-toggle="${escapeHtml(idea.id)}" ${done ? 'disabled' : ''} aria-pressed="${on}">
             <span class="lite-check" aria-hidden="true">${done ? '✓' : on ? '✓' : ''}</span>
-            <span class="lite-idea-text"><span class="lite-idea-title">${escapeHtml(idea.title)}</span>${idea.format ? `<span class="lite-idea-meta">${escapeHtml(idea.format)}</span>` : done ? '<span class="lite-idea-meta">Already scripted</span>' : ''}</span>
+            <span class="lite-idea-text"><span class="lite-idea-title">${escapeHtml(idea.title)}</span>${idea.format ? `<span class="lite-idea-meta">${escapeHtml(idea.format)}${reason ? ` · <span class="lite-why">✦ ${escapeHtml(reason)}</span>` : ''}</span>` : done ? '<span class="lite-idea-meta">Already scripted</span>' : reason ? `<span class="lite-idea-meta"><span class="lite-why">✦ ${escapeHtml(reason)}</span></span>` : ''}</span>
           </button>
           ${done ? '' : `<button class="lite-idea-x" data-trash="${escapeHtml(idea.id)}" aria-label="Not for me" title="Not for me">×</button>`}
         </div>`;
     };
 
     const banner = this.pickedBanner && this.selected.length
-      ? `<div class="lite-banner">✨ I picked ${this.selected.length} ideas to start. Swap any you don’t like, then tap <strong>Write scripts</strong>.</div>` : '';
+      ? liteNote(`I picked ${this.selected.length} ideas and mixed the formats so your week doesn’t repeat itself. Tap × on any you don’t like and I’ll swap in another, then tap <strong>Write scripts</strong>.`) : '';
 
     main.innerHTML = `
       <div class="lite-page lite-page-ideas">
@@ -658,6 +753,7 @@ export const LiteApp = {
       this.selected = litePickIdeas(specialty, liteFrequency(profile).perWeek);
       this.pinned = [...this.selected];
       this.pickedBanner = true;
+      this.thinkBeforeIdeas = true;
       rerender();
     });
     main.querySelectorAll('[data-toggle]').forEach((btn) => btn.addEventListener('click', () => {
@@ -678,6 +774,7 @@ export const LiteApp = {
         const swap = litePickIdeas(specialty, 1, this.selected);
         this.selected.push(...swap);
         this.pinned.push(...swap);
+        if (swap.length) showToast('Swapped in a different idea.', 'info');
       }
       rerender();
     }));
@@ -755,14 +852,22 @@ export const LiteApp = {
         </ol>
       </div>`;
 
+    let importing = false;
     const tryImport = (text) => {
+      if (importing) return;
       const errorBox = main.querySelector('#lite-paste-error');
       try {
         const parsed = liteParseReply(text, trip);
+        importing = true;
         errorBox.classList.add('hidden');
         const next = { ...liteGetTrip(), parsed, stage: 'review' };
         liteSaveTrip(next);
-        this.renderReview(main, profile, next);
+        const withCaption = parsed.filter((item) => item.caption).length;
+        liteThink(main, {
+          title: 'Reading ChatGPT’s reply…',
+          steps: [`Found ${parsed.length} ${parsed.length === 1 ? 'script' : 'scripts'}`, 'Matching each one to its patient question', 'Checking hooks and closing lines', withCaption === parsed.length ? 'Captions are all there' : `Captions found for ${withCaption} of ${parsed.length}`],
+          stepMs: 420
+        }).then(() => this.renderReview(main, profile, next));
       } catch (error) {
         const fix = 'Please send the complete JSON again in one code block.';
         errorBox.innerHTML = `<strong>Hmm, that didn’t work.</strong> ${escapeHtml(error.message)}<button class="lite-btn lite-btn-ghost lite-btn-sm" id="lite-copy-fix">Copy a message for ChatGPT</button>`;
@@ -959,7 +1064,15 @@ export const LiteApp = {
   },
 
   async finishTrip(main, parsed, trip) {
-    const created = await liteSaveScripts(parsed, trip);
+    const profile = await db.getProfile();
+    const freq = liteFrequency(profile);
+    const [created] = await Promise.all([
+      liteSaveScripts(parsed, trip),
+      liteThink(main, {
+        title: `Arranging ${parsed.length} ${parsed.length === 1 ? 'post' : 'posts'} on your calendar…`,
+        steps: [`Reading your ${parsed.length} ${parsed.length === 1 ? 'script' : 'scripts'}`, 'Spacing out similar formats so no two feel the same back to back', `Finding your next free days (${freq.label.toLowerCase()})`, 'Attaching a caption to each post']
+      })
+    ]);
     liteSaveTrip(null);
     const missing = trip.ideas.length - created.length;
     main.innerHTML = `
@@ -967,7 +1080,7 @@ export const LiteApp = {
         <div class="lite-burst" aria-hidden="true">✨</div>
         <h1>Done! ${created.length} ${created.length === 1 ? 'post is' : 'posts are'} scheduled.</h1>
         <p>Scripts and captions are ready. I’ll show you what to film on the day.${missing > 0 ? ` (${missing} ${missing === 1 ? 'idea wasn’t' : 'ideas weren’t'} scripted this time. ${missing === 1 ? 'It stays' : 'They stay'} in your idea list.)` : ''}</p>
-        <div class="lite-list lite-list-reveal">${created.map((reel, index) => this.rowHtml(reel).replace('class="lite-row"', `class="lite-row" style="animation-delay:${index * 90}ms"`)).join('')}</div>
+        <div class="lite-list lite-list-reveal">${created.map((reel, index) => `<div class="lite-placed" style="animation-delay:${index * 110}ms">${this.rowHtml(reel)}${reel.lite_why ? `<p class="lite-why lite-placed-why">✦ ${escapeHtml(liteDayLabel(reel.scheduled_date))}: ${escapeHtml(reel.lite_why)}</p>` : ''}</div>`).join('')}</div>
         <div class="lite-actions lite-actions-center">
           <button class="lite-btn lite-btn-secondary" id="lite-done-cal">See calendar</button>
           <button class="lite-btn lite-btn-primary" id="lite-done-home">Back to home</button>
@@ -1064,8 +1177,10 @@ export const LiteApp = {
           body.querySelector('#ls-edit').addEventListener('click', edit);
           body.querySelector('#ls-date').addEventListener('change', async (event) => {
             if (!event.target.value) return;
-            await db.saveScheduledReel({ ...reel, scheduled_date: event.target.value, updated_at: new Date().toISOString() });
-            showToast(`Moved to ${liteDayLabel(event.target.value)}.`, 'success');
+            const newDate = event.target.value;
+            const sameDay = (await db.getScheduledReels()).filter((other) => other.id !== reel.id && other.status !== 'archived' && other.scheduled_date === newDate).length;
+            await db.saveScheduledReel({ ...reel, scheduled_date: newDate, date_set_by_user: true, updated_at: new Date().toISOString() });
+            showToast(sameDay ? `Moved to ${liteDayLabel(newDate)}. You’ll have ${sameDay + 1} posts that day, and that’s fine.` : `Moved to ${liteDayLabel(newDate)}.`, 'success');
             close();
             this.go(this.tab);
           });
@@ -1145,7 +1260,7 @@ export const LiteApp = {
           const name = body.querySelector('#lst-name').value.trim();
           await db.saveProfile({
             ...latest, name, specialty: body.querySelector('#lst-specialty').value, language: body.querySelector('#lst-language').value,
-            reelLength: body.querySelector('#lst-length').value, litePostsPerWeek: chosen.perWeek, postingDays: chosen.days, maxPostsPerDay: 1
+            reelLength: body.querySelector('#lst-length').value, litePostsPerWeek: chosen.perWeek, postingDays: chosen.days
           });
           localStorage.setItem('ideamate_specialty', body.querySelector('#lst-specialty').value);
           const sideName = document.getElementById('sidebar-dr-name');
@@ -1217,7 +1332,7 @@ export const LiteApp = {
       const { bank } = liteGetIdeas(draft.specialty);
       box.innerHTML = `
         <div class="lite-onboard-card">
-          <div class="lite-searching" id="lob-searching"><span class="lite-spinner"></span>Looking through what ${escapeHtml(draft.specialty)} patients ask…</div>
+          <div id="lob-searching"></div>
           <div id="lob-found" class="lite-found hidden">
             <p class="lite-eyebrow">Found them</p>
             <h1>${bank.length} questions your patients are asking.</h1>
@@ -1228,10 +1343,15 @@ export const LiteApp = {
             <button class="lite-btn lite-btn-primary lite-btn-lg" id="lob-go">Pick my first week →</button>
           </div>
         </div>`;
-      setTimeout(() => {
-        box.querySelector('#lob-searching')?.classList.add('hidden');
+      const searching = box.querySelector('#lob-searching');
+      liteThink(searching, {
+        title: `Getting to know ${draft.specialty}…`,
+        steps: [`Opening the ${draft.specialty} question bank`, 'Sorting by what patients ask most', 'Setting aside a starter set for you'],
+        stepMs: 420
+      }).then(() => {
+        searching.classList.add('hidden');
         box.querySelector('#lob-found')?.classList.remove('hidden');
-      }, 1300);
+      });
       box.querySelectorAll('[data-per]').forEach((btn) => btn.addEventListener('click', () => {
         draft.perWeek = Number(btn.dataset.per);
         box.querySelectorAll('[data-per]').forEach((b) => b.classList.toggle('active', b === btn));
@@ -1245,7 +1365,7 @@ export const LiteApp = {
       await db.saveProfile({
         ...latest, name: draft.name, specialty: draft.specialty, phone: draft.phone, language: draft.language, audience: latest.audience || 'Patients',
         reelLength: LITE_LENGTHS.includes(latest.reelLength) ? latest.reelLength : '40s', litePostsPerWeek: chosen.perWeek,
-        postingDays: chosen.days, maxPostsPerDay: 1, appMode: 'lite', onboarded: true, tutorialSeen: true
+        postingDays: chosen.days, appMode: 'lite', onboarded: true, tutorialSeen: true
       });
       localStorage.setItem('ideamate_specialty', draft.specialty);
       localStorage.setItem('ideamate_welcome_seen_v2', '1');
