@@ -2749,3 +2749,7 @@ html.cm-unlocking body > * { visibility: hidden; }
 .lite-tour-flow li { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-radius: 10px; background: rgba(37,130,215,.07); border: 1px solid rgba(37,130,215,.2); font-size: 13px; font-weight: 600; color: #1A1A1A; }
 .lite-tour-flow li span { flex: none; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--accent-blue); color: #fff; font-size: 12px; font-weight: 800; }
 .pro-unlock-actions .btn-primary { background: linear-gradient(135deg, #3aa0ff, #1f6fd1); color: #fff; border: 0; box-shadow: 0 8px 26px rgba(58,160,255,.45); }
+
+/* IdeaMate: Delete (works on my ideas and built-in ones) */
+.btn.ideamate-delete { color: #C0392B; }
+.btn.ideamate-delete:hover { background: rgba(192, 57, 43, 0.08); color: #A93226; }

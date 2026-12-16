@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1428 694" role="img" aria-label="Content Mate">
+  <defs>
+    <linearGradient id="cm-g" gradientUnits="userSpaceOnUse" x1="760" y1="0" x2="660" y2="694">
+      <stop offset="0" stop-color="#18BCFF"/>
+      <stop offset=".5" stop-color="#0A7DFF"/>
+      <stop offset="1" stop-color="#0431F0"/>
+    </linearGradient>
+    <linearGradient id="cm-d" gradientUnits="userSpaceOnUse" x1="1400" y1="40" x2="980" y2="420">
+      <stop offset="0" stop-color="#20D8FF"/>
+      <stop offset=".55" stop-color="#0C8EFF"/>
+      <stop offset="1" stop-color="#0662FF"/>
+    </linearGradient>
+    <linearGradient id="cm-p" gradientUnits="userSpaceOnUse" x1="610" y1="250" x2="790" y2="470">
+      <stop offset="0" stop-color="#20D8FF"/>
+      <stop offset="1" stop-color="#0431F0"/>
+    </linearGradient>
+    <filter id="cm-s" filterUnits="userSpaceOnUse" x="860" y="0" width="568" height="560">
+      <feDropShadow dx="6" dy="14" stdDeviation="14" flood-color="#00168C" flood-opacity=".5"/>
+    </filter>
+  </defs>
+  <path d="M532 615H346A267.5 267.5 0 0 1 346 80H592Q614 80 634 94L1022 370" fill="none" stroke="url(#cm-g)" stroke-width="136" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M1272 232L1418 108V614A73 73 0 0 1 1272 614Z" fill="url(#cm-g)"/>
+  <path d="M909 373L1312 53A68 68 0 0 1 1396 159L1046 437A68 68 0 0 1 990 430Z" fill="url(#cm-d)" filter="url(#cm-s)"/>
+  <path d="M612 262L794 385L612 503Z" fill="url(#cm-p)" stroke="url(#cm-p)" stroke-width="34" stroke-linejoin="round"/>
+</svg>

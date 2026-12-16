@@ -77,7 +77,7 @@ export function showInstallPrompt({ force = false } = {}) {
   overlay.innerHTML = `
     <div class="tutorial-prompt-card install-prompt-card" role="dialog" aria-modal="true" aria-labelledby="install-prompt-title">
       <button class="install-prompt-close" type="button" aria-label="Close" data-install-close>✕</button>
-      <div class="install-prompt-icon"><img src="cmlogo.png" alt=""></div>
+      <div class="install-prompt-icon"><img src="favicon.svg" alt=""></div>
       <h3 id="install-prompt-title">Add Content Mate to your home screen</h3>
       <p>Open it in one tap, full screen like an app, so you can catch an idea between patients before it slips away.</p>
       ${deferredInstallEvent ? '<button class="btn btn-primary install-now-btn" type="button" data-install-now>Install now</button>' : ''}

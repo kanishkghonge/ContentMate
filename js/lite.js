@@ -168,8 +168,8 @@ function liteUpdateIdeas(ids, changes) {
 
 function liteGetIdeas(specialty) {
   const all = getIdeaMateIdeas();
-  const mine = all.filter((idea) => idea.isUserCreated && idea.status !== 'trashed');
-  const bank = all.filter((idea) => !idea.isUserCreated && idea.specialty === specialty && idea.status !== 'trashed');
+  const mine = all.filter((idea) => idea.isUserCreated && idea.status !== 'trashed' && idea.status !== 'deleted');
+  const bank = all.filter((idea) => !idea.isUserCreated && idea.specialty === specialty && idea.status !== 'trashed' && idea.status !== 'deleted');
   const order = { saved: 0, fresh: 1, used: 2 };
   const byStatus = (a, b) => (order[a.status] ?? 1) - (order[b.status] ?? 1);
   return { mine: mine.sort((a, b) => byStatus(a, b) || String(b.createdAt || '').localeCompare(String(a.createdAt || ''))), bank: bank.sort(byStatus) };
@@ -488,7 +488,7 @@ export const LiteApp = {
     this.root.innerHTML = `
       <div class="lite-shell">
         <header class="lite-top">
-          <div class="lite-brand"><img src="cmlogo.png" alt="" class="lite-logo"><span>Content Mate</span><span class="lite-pill">Lite</span></div>
+          <div class="lite-brand"><img src="favicon.svg" alt="" class="lite-logo"><span>Content Mate</span><span class="lite-pill">Lite</span></div>
           <nav class="lite-tabs-desktop" aria-label="Main">${tabLinks('lite-tab-d')}</nav>
           <button class="lite-avatar" id="lite-avatar" aria-label="Your settings">${escapeHtml(liteInitials(profile.name))}</button>
         </header>
@@ -1298,7 +1298,7 @@ export const LiteApp = {
     const stepOne = () => {
       box.innerHTML = `
         <div class="lite-onboard-card">
-          <img src="cmlogo.png" alt="" class="lite-onboard-logo">
+          <img src="favicon.svg" alt="" class="lite-onboard-logo">
           <p class="lite-eyebrow">Content Mate Lite</p>
           <h1>Meet your content intern.</h1>
           <p class="lite-onboard-sub">I find ideas, prepare the scripts and plan your posting days. You just film.</p>
